@@ -14,10 +14,11 @@ pub use atlas::{
     AtlasDocument, BlendMode, DetailLink, LayerDoc, LayerKind, LevelDoc, SCHEMA_VERSION, ScaleMode,
     SceneDocument, SheetEffect,
 };
+pub use core_geom::RoofStyle;
 pub use entities::{
     ColorRgba, EntityPayload, FloorPolyEntity, GroupEntity, LabelEntity, LightEntity, PathEntity,
-    PortalEntity, RegionEntity, RegionShape, StampEntity, SyncScope, TerritoryEntity, TokenEntity,
-    WallEntity,
+    PortalEntity, PortalKind, RegionEntity, RegionShape, RoofEntity, StampEntity, SyncScope,
+    TerritoryEntity, TokenEntity, WallEntity,
 };
 pub use ids::{AssetId, EntityId, GenId, LayerId, LevelId, PackId, SceneId};
 pub use ops::{ClipboardBundle, ClipboardEntry, ClipboardGroup, point_to_segment_distance};

@@ -91,6 +91,7 @@ impl EntityPayload {
             Self::Label(_) => "Label",
             Self::Region(_) => "Region",
             Self::Token(_) => "Token",
+            Self::Roof(_) => "Roof",
             Self::Group(_) => "Group",
         }
     }
@@ -132,6 +133,7 @@ impl EntityPayload {
                 let half = Vec2::splat(t.radius.max(8.0));
                 Some(Aabb2::from_corners(t.position - half, t.position + half))
             }
+            Self::Roof(r) => Aabb2::from_points(r.outer_corners()),
             Self::Group(_) => None,
         }
     }
@@ -160,6 +162,14 @@ impl EntityPayload {
                 .iter()
                 .any(|s| region_shape_hit_test(s, world_pt, tol)),
             Self::Token(t) => world_pt.distance(t.position) <= t.radius.max(tol),
+            Self::Roof(r) => {
+                let (sin, cos) = (-r.rotation_rad).sin_cos();
+                let d = world_pt - r.center;
+                let local = Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+                let pad = r.overhang.max(0.0) + tol;
+                local.x.abs() <= r.size.x.abs().max(16.0) * 0.5 + pad
+                    && local.y.abs() <= r.size.y.abs().max(16.0) * 0.5 + pad
+            }
             Self::Group(_) => false,
         }
     }
@@ -191,6 +201,7 @@ impl EntityPayload {
                 }
             }
             Self::Token(t) => t.position += delta,
+            Self::Roof(r) => r.center += delta,
             Self::Group(_) => {}
         }
     }
@@ -233,6 +244,10 @@ impl EntityPayload {
                 }
             }
             Self::Token(t) => t.position = rot(t.position),
+            Self::Roof(r) => {
+                r.center = rot(r.center);
+                r.rotation_rad += angle_rad;
+            }
             Self::Group(_) => {}
         }
     }
@@ -285,6 +300,13 @@ impl EntityPayload {
                 t.position = sc(t.position);
                 t.radius = (t.radius * uniform).clamp(8.0, 512.0);
             }
+            Self::Roof(r) => {
+                r.center = sc(r.center);
+                r.size = Vec2::new(
+                    (r.size.x * sx.abs()).max(24.0),
+                    (r.size.y * sy.abs()).max(24.0),
+                );
+            }
             Self::Group(_) => {}
         }
     }
@@ -308,6 +330,7 @@ impl EntityPayload {
             Self::Floor(f) => f.polygon.exterior.clone(),
             Self::Path(p) => p.points.clone(),
             Self::Territory(t) => t.polygon.exterior.clone(),
+            Self::Roof(r) => r.base_corners().to_vec(),
             _ => Vec::new(),
         }
     }
@@ -360,6 +383,20 @@ impl EntityPayload {
                 } else {
                     false
                 }
+            }
+            Self::Roof(r) => {
+                if index >= 4 {
+                    return false;
+                }
+                let corners = r.base_corners();
+                let opposite = corners[(index + 2) % 4];
+                let new_center = (pos + opposite) * 0.5;
+                let (sin, cos) = (-r.rotation_rad).sin_cos();
+                let diff = pos - opposite;
+                let local = Vec2::new(diff.x * cos - diff.y * sin, diff.x * sin + diff.y * cos);
+                r.center = new_center;
+                r.size = Vec2::new(local.x.abs().max(24.0), local.y.abs().max(24.0));
+                true
             }
             _ => false,
         }
@@ -586,20 +623,15 @@ fn scale_region_shape(shape: &mut RegionShape, sc: impl Fn(Vec2) -> Vec2, unifor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entities::{ColorRgba, FloorPolyEntity, WallEntity};
-    use core_geom::{SenseBlock, WallDirection};
+    use crate::entities::{ColorRgba, FloorPolyEntity, RoofEntity, WallEntity};
+    use core_geom::RoofStyle;
 
     #[test]
     fn wall_translate_rotate_scale_and_vertex_edit() {
-        let mut wall = EntityPayload::Wall(WallEntity {
-            a: Vec2::new(0.0, 0.0),
-            b: Vec2::new(100.0, 0.0),
-            sight: SenseBlock::Opaque,
-            light: SenseBlock::Opaque,
-            sound: SenseBlock::Opaque,
-            blocks_move: true,
-            direction: WallDirection::Both,
-        });
+        let mut wall = EntityPayload::Wall(WallEntity::new_solid(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(100.0, 0.0),
+        ));
 
         assert!(wall.hit_test(Vec2::new(50.0, 3.0), 5.0));
         assert!(!wall.hit_test(Vec2::new(50.0, 20.0), 5.0));
@@ -660,5 +692,36 @@ mod tests {
         let json = bundle.to_json().expect("serialize clipboard");
         let parsed = ClipboardBundle::from_json(&json).expect("deserialize clipboard");
         assert_eq!(parsed, bundle);
+    }
+
+    #[test]
+    fn roof_entity_hit_test_transform_and_corner_resize() {
+        let mut roof = EntityPayload::Roof(RoofEntity {
+            center: Vec2::new(200.0, 200.0),
+            size: Vec2::new(160.0, 100.0),
+            rotation_rad: 0.0,
+            style: RoofStyle::Dormer,
+            pitch_deg: 35.0,
+            overhang: 10.0,
+            dormer_count: 2,
+            sun_azimuth_deg: 225.0,
+            sun_elevation_deg: 45.0,
+            color: ColorRgba::new(0.65, 0.30, 0.22, 1.0),
+            fill_asset: None,
+        });
+
+        assert_eq!(roof.kind_label(), "Roof");
+        assert!(roof.hit_test(Vec2::new(200.0, 200.0), 4.0));
+        assert!(!roof.hit_test(Vec2::new(400.0, 400.0), 4.0));
+        assert_eq!(roof.editable_vertices().len(), 4);
+
+        roof.translate(Vec2::new(50.0, -20.0));
+        assert!(roof.hit_test(Vec2::new(250.0, 180.0), 4.0));
+
+        // Dragging bottom-right corner keeps top-left corner anchored
+        let before_tl = roof.editable_vertices()[0];
+        assert!(roof.set_vertex(2, Vec2::new(400.0, 300.0)));
+        let after_tl = roof.editable_vertices()[0];
+        assert!((before_tl - after_tl).length() < 1e-2);
     }
 }

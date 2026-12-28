@@ -285,6 +285,7 @@ const fn hit_priority(payload: &EntityPayload) -> u8 {
         EntityPayload::Portal(_) => 40,
         EntityPayload::Wall(_) => 35,
         EntityPayload::Path(_) | EntityPayload::Stamp(_) | EntityPayload::Label(_) => 30,
+        EntityPayload::Roof(_) => 25,
         EntityPayload::Region(_) | EntityPayload::Territory(_) => 20,
         EntityPayload::Floor(_) => 10,
         EntityPayload::Group(_) => 0,
@@ -626,7 +627,6 @@ pub fn rotate_handle_pos(bounds: Aabb2, zoom: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_geom::{SenseBlock, WallDirection};
     use core_schema::WallEntity;
 
     #[test]
@@ -635,29 +635,19 @@ mod tests {
         let w1 = arena.insert(
             LayerId(3),
             1,
-            EntityPayload::Wall(WallEntity {
-                a: Vec2::new(0.0, 0.0),
-                b: Vec2::new(100.0, 0.0),
-                sight: SenseBlock::Opaque,
-                light: SenseBlock::Opaque,
-                sound: SenseBlock::Opaque,
-                blocks_move: true,
-                direction: WallDirection::Both,
-            }),
+            EntityPayload::Wall(WallEntity::new_solid(
+                Vec2::new(0.0, 0.0),
+                Vec2::new(100.0, 0.0),
+            )),
             true,
         );
         let w2 = arena.insert(
             LayerId(3),
             1,
-            EntityPayload::Wall(WallEntity {
-                a: Vec2::new(100.0, 0.0),
-                b: Vec2::new(100.0, 100.0),
-                sight: SenseBlock::Opaque,
-                light: SenseBlock::Opaque,
-                sound: SenseBlock::Opaque,
-                blocks_move: true,
-                direction: WallDirection::Both,
-            }),
+            EntityPayload::Wall(WallEntity::new_solid(
+                Vec2::new(100.0, 0.0),
+                Vec2::new(100.0, 100.0),
+            )),
             true,
         );
 

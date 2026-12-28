@@ -3,11 +3,14 @@
 //! computes Line-of-Sight & Light polygons, and builds adjacent-level ghost overlays.
 
 use bytemuck::{Pod, Zeroable};
-use core_geom::{SenseKind, WallSegment, WallSpatialIndex, compute_visibility_polygon};
+use core_geom::{
+    EvaluatedRoof, SenseKind, WallSegment, WallSpatialIndex, compute_visibility_polygon,
+    evaluate_roof,
+};
 use core_history::MvccArena;
 use core_schema::{
     ColorRgba, EntityId, EntityPayload, FloorPolyEntity, LayerDoc, LayerId, LevelId, LightEntity,
-    PathEntity, PortalEntity, TokenEntity,
+    PathEntity, PortalEntity, RoofEntity, TokenEntity,
 };
 use glam::Vec2;
 use std::collections::HashMap;
@@ -48,6 +51,19 @@ pub struct EvaluatedVision {
     pub polygon: Vec<Vec2>,
 }
 
+/// Evaluated architectural roof with precomputed facets, directional sunlight, and cast shadow.
+#[derive(Debug, Clone)]
+pub struct EvaluatedRoofItem {
+    /// Owning roof entity ID.
+    pub id: EntityId,
+    /// Owning layer opacity (`0.0..=1.0`).
+    pub layer_opacity: f32,
+    /// Source roof entity metadata (base color, style, pitch, sun angles).
+    pub roof: RoofEntity,
+    /// Precomputed 2D facets, 3D normals, ridges, creases, and shadow polygon.
+    pub evaluated: EvaluatedRoof,
+}
+
 /// Complete evaluated frame snapshot for one vertical level, sorted by layer Z-order.
 #[derive(Debug, Clone, Default)]
 pub struct EvaluatedScene {
@@ -59,6 +75,8 @@ pub struct EvaluatedScene {
     pub walls: Vec<(EntityId, f32, Vec2, Vec2)>,
     /// Active portals `(id, layer_opacity, portal)` (doors/windows) on this level.
     pub portals: Vec<(EntityId, f32, PortalEntity)>,
+    /// Active architectural roofs with directional sunlight evaluation.
+    pub roofs: Vec<EvaluatedRoofItem>,
     /// Active dynamic lights with precomputed shadow polygons.
     pub lights: Vec<EvaluatedLight>,
     /// Active observer tokens with precomputed vision polygons.
@@ -76,6 +94,8 @@ pub struct GhostLevelOverlay {
     pub walls: Vec<(Vec2, Vec2)>,
     /// Ghost portal segments.
     pub portals: Vec<(Vec2, Vec2)>,
+    /// Ghost roof footprints.
+    pub roofs: Vec<EvaluatedRoof>,
 }
 
 /// Evaluates all entities on `level` without layer visibility filtering.
@@ -111,6 +131,7 @@ pub fn evaluate_scene_filtered(
     let mut paths = Vec::new();
     let mut walls = Vec::new();
     let mut portals = Vec::new();
+    let mut roofs = Vec::new();
     let mut raw_lights = Vec::new();
     let mut raw_tokens = Vec::new();
 
@@ -125,6 +146,15 @@ pub fn evaluate_scene_filtered(
             EntityPayload::Portal(p) => {
                 barriers.push(p.to_segment(id.0, level_bit));
                 portals.push((id, opacity, p.clone()));
+            }
+            EntityPayload::Roof(r) => {
+                let evaluated = evaluate_roof(r.to_params());
+                roofs.push(EvaluatedRoofItem {
+                    id,
+                    layer_opacity: opacity,
+                    roof: r.clone(),
+                    evaluated,
+                });
             }
             EntityPayload::Light(l) => raw_lights.push((id, opacity, l.clone())),
             EntityPayload::Token(t) => raw_tokens.push((id, opacity, t.clone())),
@@ -186,6 +216,7 @@ pub fn evaluate_scene_filtered(
         paths,
         walls,
         portals,
+        roofs,
         lights,
         visions,
         indexed_barrier_count,
@@ -212,6 +243,7 @@ pub fn evaluate_ghost_level(
             EntityPayload::Floor(f) => overlay.floors.push(f.clone()),
             EntityPayload::Wall(w) => overlay.walls.push((w.a, w.b)),
             EntityPayload::Portal(p) => overlay.portals.push((p.a, p.b)),
+            EntityPayload::Roof(r) => overlay.roofs.push(evaluate_roof(r.to_params())),
             _ => {}
         }
     }
@@ -276,6 +308,17 @@ pub fn triangulate_star_polygon(
     verts
 }
 
+/// Modulates a base roof color by its directional Lambertian `light_factor` and `layer_opacity`.
+#[must_use]
+pub fn shade_roof_color(base: ColorRgba, light_factor: f32, layer_opacity: f32) -> ColorRgba {
+    ColorRgba::new(
+        (base.r * light_factor).clamp(0.0, 1.0),
+        (base.g * light_factor).clamp(0.0, 1.0),
+        (base.b * light_factor).clamp(0.0, 1.0),
+        (base.a * layer_opacity).clamp(0.0, 1.0),
+    )
+}
+
 fn circle_ring(origin: Vec2, radius: f32, segments: usize) -> Vec<Vec2> {
     let mut pts = Vec::with_capacity(segments);
     let step = std::f32::consts::TAU / segments as f32;
@@ -289,7 +332,7 @@ fn circle_ring(origin: Vec2, radius: f32, segments: usize) -> Vec<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_geom::{SenseBlock, WallDirection};
+    use core_geom::RoofStyle;
     use core_schema::{SceneDocument, SceneId, WallEntity};
 
     #[test]
@@ -298,15 +341,7 @@ mod tests {
         let upper = scene.add_level("Upper").expect("level 1");
         let mut arena = MvccArena::new();
 
-        let wall = WallEntity {
-            a: Vec2::new(100.0, 100.0),
-            b: Vec2::new(300.0, 100.0),
-            sight: SenseBlock::Opaque,
-            light: SenseBlock::Opaque,
-            sound: SenseBlock::Opaque,
-            blocks_move: true,
-            direction: WallDirection::Both,
-        };
+        let wall = WallEntity::new_solid(Vec2::new(100.0, 100.0), Vec2::new(300.0, 100.0));
         arena.insert(
             LayerId(3),
             LevelId(0).bit(),
@@ -328,5 +363,39 @@ mod tests {
         let eval_hidden = evaluate_scene_filtered(&arena, LevelId(0), &scene.layers);
         assert_eq!(eval_hidden.walls.len(), 0);
         assert_eq!(eval_hidden.indexed_barrier_count, 0);
+    }
+
+    #[test]
+    fn roof_evaluation_and_directional_shading_respect_layers() {
+        let scene = SceneDocument::new_tactical(SceneId(1), "Manor", 1024, 1024);
+        let mut arena = MvccArena::new();
+        arena.insert(
+            LayerId(3),
+            LevelId(0).bit(),
+            EntityPayload::Roof(RoofEntity {
+                center: Vec2::new(400.0, 300.0),
+                size: Vec2::new(240.0, 140.0),
+                rotation_rad: 0.0,
+                style: RoofStyle::Hip,
+                pitch_deg: 35.0,
+                overhang: 12.0,
+                dormer_count: 1,
+                sun_azimuth_deg: 225.0,
+                sun_elevation_deg: 45.0,
+                color: ColorRgba::new(0.7, 0.35, 0.25, 1.0),
+                fill_asset: None,
+            }),
+            false,
+        );
+
+        let eval = evaluate_scene_filtered(&arena, LevelId(0), &scene.layers);
+        assert_eq!(eval.roofs.len(), 1);
+        assert_eq!(eval.roofs[0].evaluated.facets.len(), 4);
+        let lit = shade_roof_color(
+            eval.roofs[0].roof.color,
+            eval.roofs[0].evaluated.facets[0].light_factor,
+            eval.roofs[0].layer_opacity,
+        );
+        assert!(lit.r > 0.0 && lit.r <= 1.0);
     }
 }

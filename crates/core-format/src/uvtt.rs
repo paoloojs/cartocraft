@@ -9,8 +9,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use core_geom::{DoorState, SenseBlock, WallDirection};
 use core_math::{DistanceMetric, GridKind, GridSpec};
 use core_schema::{
-    ColorRgba, EntityId, EntityPayload, LayerId, LightEntity, PortalEntity, SceneDocument, SceneId,
-    WallEntity,
+    ColorRgba, EntityId, EntityPayload, LayerId, LightEntity, PortalEntity, PortalKind,
+    SceneDocument, SceneId, WallEntity,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -139,6 +139,7 @@ pub fn import_uvtt_json(
                 sound: SenseBlock::Opaque,
                 blocks_move: true,
                 direction: WallDirection::Both,
+                generated_by_floor: None,
             };
             scene
                 .entities
@@ -158,6 +159,8 @@ pub fn import_uvtt_json(
                     DoorState::Open
                 },
                 asset: None,
+                kind: PortalKind::Door,
+                freestanding: portal.freestanding,
             };
             scene
                 .entities
@@ -228,7 +231,7 @@ pub fn export_uvtt_json(scene: &SceneDocument) -> Result<String, FormatError> {
                     ],
                     rotation: (p.b - p.a).y.atan2((p.b - p.a).x),
                     closed: !matches!(p.state, DoorState::Open),
-                    freestanding: false,
+                    freestanding: p.freestanding,
                 });
             }
             EntityPayload::Light(l) => {

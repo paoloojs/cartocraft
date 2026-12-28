@@ -42,7 +42,7 @@ Each phase is organized as a **verifiable vertical slice** with concrete technic
 
 ### 2A — Tactical Battlemap Suite
 - [x] **Sprint 2A.1:** `SelectTool` (affine `TransformBox` translate/scale/rotate, direct vertex dragging, marquee box-select, grouping + *Enter Group*, Flip H/V, JSON clipboard Copy/Paste/Duplicate, atomic MVCC undo), full **Composable Layer Manager** (reorder, visibility, lock, opacity, 21 blend modes), **Multi-Level (`Level[]`)** switcher with **Ghost Adjacent Level** overlay, and live entity **Inspector**.
-- [ ] **Sprint 2A.2:** `FloorShapeTool` (boolean union/subtract with automatic perimeter walls), `WallTool` (auto-merge, segment split), `PortalTool` (angular wall snapping & freestanding), `RoofTool` (gable/hip/dormer with directional sunlight).
+- [x] **Sprint 2A.2:** `FloorShapeTool` (boolean union/subtract with automatic perimeter walls), `WallTool` (auto-merge, segment split), `PortalTool` (angular wall snapping & freestanding), `RoofTool` (gable/hip/dormer with directional sunlight).
 - [ ] **Sprint 2A.3:** Real `wgpu` viewport pipeline + asynchronous GPU texture cache & thumbnail browser, `ObjectTool`, `ScatterTool` (area/density Poisson-disc placement), `PathTool` (Chaikin + polar stroking), `TerrainBrush` (8-slot height-modulated splatting + biomes), `CaveBrush` & `WaterBrush` (Marching Squares + animated UV water shader), `TextTool` (MSDF & curved typography), `TraceImage`.
 - [ ] **Sprint 2A.4:** Local GPU `TiledExportRenderer` (`4K`/`8K`/`16K+` PNG/WebP, Multiplane separate layers, 16-bit Heightmap, full `.dd2vtt` with rendered image).
 

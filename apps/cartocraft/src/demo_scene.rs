@@ -2,11 +2,12 @@
 //! `Upper Battlements`), grouped pillars, interactive doors, dynamic lights, and an observer
 //! token on startup (zero external assets required).
 
-use core_geom::{DoorState, Polygon2D, SenseBlock, WallDirection};
+use core_geom::{DoorState, Polygon2D, RoofStyle};
 use core_history::MvccArena;
 use core_schema::{
     ColorRgba, EntityPayload, FloorPolyEntity, GroupEntity, LayerId, LevelId, LightEntity,
-    PortalEntity, SceneDocument, SceneId, SyncScope, TokenEntity, WallEntity,
+    PortalEntity, PortalKind, RoofEntity, SceneDocument, SceneId, SyncScope, TokenEntity,
+    WallEntity,
 };
 use glam::Vec2;
 
@@ -84,6 +85,8 @@ pub fn build_starter_scene() -> (SceneDocument, MvccArena<EntityPayload>) {
             b: Vec2::new(800.0, 680.0),
             state: DoorState::Closed,
             asset: None,
+            kind: PortalKind::Door,
+            freestanding: false,
         }),
         false,
     );
@@ -177,18 +180,30 @@ pub fn build_starter_scene() -> (SceneDocument, MvccArena<EntityPayload>) {
         false,
     );
 
+    // Architectural dormer roof crowning a side guardhouse on the upper level
+    arena.insert(
+        obj_layer,
+        lvl1,
+        EntityPayload::Roof(RoofEntity {
+            center: Vec2::new(1120.0, 820.0),
+            size: Vec2::new(320.0, 180.0),
+            rotation_rad: 0.0,
+            style: RoofStyle::Dormer,
+            pitch_deg: 36.0,
+            overhang: 14.0,
+            dormer_count: 2,
+            sun_azimuth_deg: 225.0,
+            sun_elevation_deg: 45.0,
+            color: ColorRgba::new(0.62, 0.31, 0.23, 1.0),
+            fill_asset: None,
+        }),
+        false,
+    );
+
     arena.create_snapshot("Initial Starter Keep");
     (scene, arena)
 }
 
 const fn make_wall(a: Vec2, b: Vec2) -> EntityPayload {
-    EntityPayload::Wall(WallEntity {
-        a,
-        b,
-        sight: SenseBlock::Opaque,
-        light: SenseBlock::Opaque,
-        sound: SenseBlock::Opaque,
-        blocks_move: true,
-        direction: WallDirection::Both,
-    })
+    EntityPayload::Wall(WallEntity::new_solid(a, b))
 }

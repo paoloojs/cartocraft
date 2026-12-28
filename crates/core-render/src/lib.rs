@@ -8,8 +8,9 @@ pub mod tiled_export;
 
 pub use camera::Camera2D;
 pub use scene_eval::{
-    EvaluatedLight, EvaluatedScene, EvaluatedVision, GhostLevelOverlay, RenderVertex2D,
-    evaluate_ghost_level, evaluate_scene, evaluate_scene_filtered,
+    EvaluatedLight, EvaluatedRoofItem, EvaluatedScene, EvaluatedVision, GhostLevelOverlay,
+    RenderVertex2D, evaluate_ghost_level, evaluate_scene, evaluate_scene_filtered,
+    shade_roof_color,
 };
 pub use tiled_export::{ExportTile, plan_tiled_export};
 

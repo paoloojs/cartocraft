@@ -7,6 +7,7 @@
 //! interchange, and asynchronous SQLite FTS5 asset indexing.
 
 mod app;
+mod arch_tools;
 mod demo_scene;
 mod selection;
 

@@ -1,5 +1,11 @@
 //! Main `eframe` + `egui_dock` application state and interactive 2D viewport.
 
+use crate::arch_tools::{
+    FloorBoolMode, FloorShapeKind, FloorToolConfig, PortalPreview, PortalToolConfig,
+    RoofToolConfig, WallToolConfig, WallToolMode, apply_floor_boolean_op, build_roof_entity,
+    compute_portal_preview, insert_wall_with_topology, make_floor_circle, make_floor_rect,
+    place_portal_atomic, place_roof_atomic, snap_wall_point, split_wall_at_point,
+};
 use crate::demo_scene::build_starter_scene;
 use crate::selection::{
     ActiveDrag, ScaleCorner, SelectionState, box_select_scoped, build_clipboard_bundle,
@@ -8,15 +14,20 @@ use crate::selection::{
     ungroup_selection,
 };
 use core_assets::{AssetCategory, AssetEntry, MemoryAssetCatalog};
-use core_geom::{DoorState, SenseBlock, WallDirection};
+use core_geom::{
+    DoorState, Polygon2D, RoofStyle, SenseBlock, WallDirection, evaluate_roof,
+    project_point_on_segment, snap_to_grid_point, triangulate_polygon,
+};
 use core_history::{MvccArena, VersionedRecord};
 use core_math::{Aabb2, DistanceMetric, GridKind};
-use core_render::{Camera2D, evaluate_ghost_level, evaluate_scene_filtered, plan_tiled_export};
+use core_render::{
+    Camera2D, evaluate_ghost_level, evaluate_scene_filtered, plan_tiled_export, shade_roof_color,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use core_schema::TokenEntity;
 use core_schema::{
-    BlendMode, ClipboardBundle, EntityPayload, LayerId, LayerKind, LevelId, LightEntity,
-    SceneDocument, WallEntity,
+    BlendMode, ClipboardBundle, ColorRgba, EntityPayload, LayerId, LayerKind, LevelId, LightEntity,
+    PortalKind, SceneDocument,
 };
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2 as EguiVec2};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
@@ -35,7 +46,10 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTool {
     Select,
+    FloorShape,
     DrawWall,
+    Portal,
+    Roof,
     PlaceLight,
     MeasureRuler,
 }
@@ -65,7 +79,15 @@ pub struct CartoCraftApp {
     show_grid: bool,
     show_lighting: bool,
     show_vision: bool,
+    floor_cfg: FloorToolConfig,
+    wall_cfg: WallToolConfig,
+    portal_cfg: PortalToolConfig,
+    roof_cfg: RoofToolConfig,
+    floor_drag: Option<(Vec2, Vec2)>,
+    floor_poly_pts: Vec<Vec2>,
     pending_wall_start: Option<Vec2>,
+    portal_free_drag: Option<(Vec2, Vec2)>,
+    roof_drag: Option<(Vec2, Vec2)>,
     ruler_points: Option<(Vec2, Vec2)>,
     new_layer_name: String,
     new_layer_kind: LayerKind,
@@ -124,7 +146,15 @@ impl CartoCraftApp {
             show_grid: true,
             show_lighting: true,
             show_vision: true,
+            floor_cfg: FloorToolConfig::default(),
+            wall_cfg: WallToolConfig::default(),
+            portal_cfg: PortalToolConfig::default(),
+            roof_cfg: RoofToolConfig::default(),
+            floor_drag: None,
+            floor_poly_pts: Vec::new(),
             pending_wall_start: None,
+            portal_free_drag: None,
+            roof_drag: None,
             ruler_points: None,
             new_layer_name: "New Layer".to_string(),
             new_layer_kind: LayerKind::Object,
@@ -172,6 +202,61 @@ impl CartoCraftApp {
             .iter()
             .find(|l| self.scene.is_layer_editable(l.id, self.active_level))
             .map_or(LayerId(3), |l| l.id)
+    }
+
+    fn effective_floor_layer(&self) -> LayerId {
+        if self
+            .scene
+            .is_layer_editable(self.active_layer, self.active_level)
+            && self
+                .scene
+                .layer_by_id(self.active_layer)
+                .is_some_and(|l| matches!(l.kind, LayerKind::Brush | LayerKind::Land))
+        {
+            return self.active_layer;
+        }
+        self.scene
+            .layers
+            .iter()
+            .find(|l| {
+                l.kind == LayerKind::Brush && self.scene.is_layer_editable(l.id, self.active_level)
+            })
+            .map_or_else(|| self.effective_draw_layer(), |l| l.id)
+    }
+
+    fn clear_tool_drafts(&mut self) {
+        self.floor_drag = None;
+        self.floor_poly_pts.clear();
+        self.pending_wall_start = None;
+        self.portal_free_drag = None;
+        self.roof_drag = None;
+    }
+
+    fn commit_floor_polygon(&mut self, poly: Polygon2D) {
+        let floor_layer = self.effective_floor_layer();
+        let wall_layer = self.effective_draw_layer();
+        let res = apply_floor_boolean_op(
+            &mut self.arena,
+            &self.scene,
+            self.active_level,
+            (floor_layer, wall_layer),
+            poly,
+            &self.floor_cfg,
+        );
+        if !res.created_floors.is_empty() || res.replaced_floors > 0 {
+            self.selection.selected = res.created_floors.clone();
+            let op_name = match self.floor_cfg.mode {
+                FloorBoolMode::Union => "Unioned",
+                FloorBoolMode::Subtract => "Subtracted",
+            };
+            self.status_message = format!(
+                "{op_name} floor -> {} floor(s), {} auto-wall(s) (Ctrl+Z to undo)",
+                res.created_floors.len(),
+                res.created_walls.len()
+            );
+        } else {
+            self.status_message = "Floor boolean produced no changes".to_string();
+        }
     }
 
     fn refresh_asset_search(&mut self) {
@@ -557,7 +642,14 @@ impl CartoCraftApp {
                         self.status_message = "Cancelled transform".to_string();
                     }
                 } else if self.pending_wall_start.take().is_some() {
-                    self.status_message = "Cancelled wall placement".to_string();
+                    self.status_message = "Ended wall chain".to_string();
+                } else if !self.floor_poly_pts.is_empty() || self.floor_drag.take().is_some() {
+                    self.floor_poly_pts.clear();
+                    self.status_message = "Cancelled floor shape".to_string();
+                } else if self.roof_drag.take().is_some() {
+                    self.status_message = "Cancelled roof placement".to_string();
+                } else if self.portal_free_drag.take().is_some() {
+                    self.status_message = "Cancelled portal placement".to_string();
                 } else if self.selection.exit_group() {
                     self.status_message = "Exited group editing".to_string();
                 } else if !self.selection.selected.is_empty() {
@@ -565,18 +657,53 @@ impl CartoCraftApp {
                 }
             }
 
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter))
+                && self.tool == ActiveTool::FloorShape
+                && self.floor_cfg.shape == FloorShapeKind::Polygon
+                && self.floor_poly_pts.len() >= 3
+            {
+                let pts = std::mem::take(&mut self.floor_poly_pts);
+                self.commit_floor_polygon(Polygon2D::from_exterior(pts));
+            }
+
             // Single-key tool hotkeys
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::V)) {
+                self.clear_tool_drafts();
                 self.tool = ActiveTool::Select;
             }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::F)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::FloorShape;
+            }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::W)) {
+                self.clear_tool_drafts();
                 self.tool = ActiveTool::DrawWall;
             }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::P)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::Portal;
+            }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::R)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::Roof;
+            }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
+                self.clear_tool_drafts();
                 self.tool = ActiveTool::PlaceLight;
             }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::M)) {
+                self.clear_tool_drafts();
                 self.tool = ActiveTool::MeasureRuler;
+            }
+            if self.tool == ActiveTool::Portal {
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Q)) {
+                    self.portal_cfg.freestanding_angle_deg =
+                        (self.portal_cfg.freestanding_angle_deg - 15.0).rem_euclid(360.0);
+                }
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::E)) {
+                    self.portal_cfg.freestanding_angle_deg =
+                        (self.portal_cfg.freestanding_angle_deg + 15.0).rem_euclid(360.0);
+                }
             }
         }
     }
@@ -709,10 +836,17 @@ impl eframe::App for CartoCraftApp {
                 });
 
                 ui.separator();
+                let prev_tool = self.tool;
                 ui.selectable_value(&mut self.tool, ActiveTool::Select, "Select (V)");
+                ui.selectable_value(&mut self.tool, ActiveTool::FloorShape, "Floor (F)");
                 ui.selectable_value(&mut self.tool, ActiveTool::DrawWall, "Wall (W)");
+                ui.selectable_value(&mut self.tool, ActiveTool::Portal, "Portal (P)");
+                ui.selectable_value(&mut self.tool, ActiveTool::Roof, "Roof (R)");
                 ui.selectable_value(&mut self.tool, ActiveTool::PlaceLight, "Light (L)");
                 ui.selectable_value(&mut self.tool, ActiveTool::MeasureRuler, "Measure (M)");
+                if self.tool != prev_tool {
+                    self.clear_tool_drafts();
+                }
 
                 ui.separator();
                 ui.checkbox(&mut self.show_grid, "Grid");
@@ -759,6 +893,213 @@ impl eframe::App for CartoCraftApp {
                     );
                 }
             });
+
+            // Contextual Tool Options Bar for Sprint 2A.2 Architectural Tools
+            match self.tool {
+                ActiveTool::FloorShape => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("FloorShapeTool:");
+                        ui.selectable_value(
+                            &mut self.floor_cfg.shape,
+                            FloorShapeKind::Rectangle,
+                            "Rect",
+                        );
+                        ui.selectable_value(
+                            &mut self.floor_cfg.shape,
+                            FloorShapeKind::Polygon,
+                            "Polygon",
+                        );
+                        ui.selectable_value(
+                            &mut self.floor_cfg.shape,
+                            FloorShapeKind::Circle,
+                            "Circle",
+                        );
+                        ui.separator();
+                        ui.selectable_value(
+                            &mut self.floor_cfg.mode,
+                            FloorBoolMode::Union,
+                            "Union (+)",
+                        );
+                        ui.selectable_value(
+                            &mut self.floor_cfg.mode,
+                            FloorBoolMode::Subtract,
+                            "Subtract (-)",
+                        );
+                        ui.separator();
+                        ui.checkbox(&mut self.floor_cfg.auto_walls, "Auto Perimeter Walls");
+                        ui.checkbox(&mut self.floor_cfg.snap_to_grid, "Grid Snap");
+                        ui.separator();
+                        ui.label("Fill:");
+                        for (label, col) in [
+                            ("Stone", ColorRgba::new(0.24, 0.23, 0.27, 1.0)),
+                            ("Wood", ColorRgba::new(0.36, 0.25, 0.17, 1.0)),
+                            ("Marble", ColorRgba::new(0.46, 0.48, 0.52, 1.0)),
+                            ("Earth", ColorRgba::new(0.27, 0.22, 0.18, 1.0)),
+                        ] {
+                            if ui
+                                .selectable_label(self.floor_cfg.color == col, label)
+                                .clicked()
+                            {
+                                self.floor_cfg.color = col;
+                            }
+                        }
+                        if self.floor_cfg.shape == FloorShapeKind::Polygon
+                            && self.floor_poly_pts.len() >= 3
+                            && ui.button("Close Polygon (Enter)").clicked()
+                        {
+                            let pts = std::mem::take(&mut self.floor_poly_pts);
+                            self.commit_floor_polygon(Polygon2D::from_exterior(pts));
+                        }
+                    });
+                }
+                ActiveTool::DrawWall => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("WallTool:");
+                        ui.selectable_value(
+                            &mut self.wall_cfg.mode,
+                            WallToolMode::DrawChain,
+                            "Draw Chain",
+                        );
+                        ui.selectable_value(
+                            &mut self.wall_cfg.mode,
+                            WallToolMode::SplitSegment,
+                            "Split Wall",
+                        );
+                        ui.separator();
+                        ui.checkbox(&mut self.wall_cfg.auto_merge, "Auto-Merge");
+                        ui.checkbox(&mut self.wall_cfg.auto_split, "Auto-Split");
+                        ui.checkbox(&mut self.wall_cfg.snap_endpoints, "Snap Pts");
+                        ui.checkbox(&mut self.wall_cfg.snap_grid, "Grid");
+                        ui.separator();
+                        egui::ComboBox::from_id_salt("wall_tool_sight")
+                            .selected_text(format!("Sight: {:?}", self.wall_cfg.sight))
+                            .width(105.0)
+                            .show_ui(ui, |ui| {
+                                for s in [SenseBlock::Opaque, SenseBlock::Terrain, SenseBlock::None]
+                                {
+                                    ui.selectable_value(
+                                        &mut self.wall_cfg.sight,
+                                        s,
+                                        format!("{s:?}"),
+                                    );
+                                }
+                            });
+                        egui::ComboBox::from_id_salt("wall_tool_dir")
+                            .selected_text(format!("{:?}", self.wall_cfg.direction))
+                            .width(85.0)
+                            .show_ui(ui, |ui| {
+                                for d in [
+                                    WallDirection::Both,
+                                    WallDirection::LeftOnly,
+                                    WallDirection::RightOnly,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.wall_cfg.direction,
+                                        d,
+                                        format!("{d:?}"),
+                                    );
+                                }
+                            });
+                        if self.pending_wall_start.is_some()
+                            && ui.small_button("End Chain (Esc)").clicked()
+                        {
+                            self.pending_wall_start = None;
+                        }
+                    });
+                }
+                ActiveTool::Portal => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("PortalTool:");
+                        ui.selectable_value(&mut self.portal_cfg.kind, PortalKind::Door, "Door");
+                        ui.selectable_value(
+                            &mut self.portal_cfg.kind,
+                            PortalKind::Window,
+                            "Window",
+                        );
+                        ui.separator();
+                        egui::ComboBox::from_id_salt("portal_tool_state")
+                            .selected_text(format!("{:?}", self.portal_cfg.initial_state))
+                            .width(95.0)
+                            .show_ui(ui, |ui| {
+                                for s in [
+                                    DoorState::Closed,
+                                    DoorState::Open,
+                                    DoorState::Locked,
+                                    DoorState::SecretClosed,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.portal_cfg.initial_state,
+                                        s,
+                                        format!("{s:?}"),
+                                    );
+                                }
+                            });
+                        ui.add(
+                            egui::Slider::new(&mut self.portal_cfg.width, 32.0..=240.0)
+                                .text("Width px"),
+                        );
+                        ui.checkbox(&mut self.portal_cfg.snap_to_wall, "Snap to Wall");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.portal_cfg.freestanding_angle_deg,
+                                0.0..=345.0,
+                            )
+                            .step_by(15.0)
+                            .text("Angle° (Q/E)"),
+                        );
+                    });
+                }
+                ActiveTool::Roof => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("RoofTool:");
+                        for style in RoofStyle::ALL {
+                            ui.selectable_value(
+                                &mut self.roof_cfg.style,
+                                style,
+                                format!("{style:?}"),
+                            );
+                        }
+                        ui.separator();
+                        ui.add(
+                            egui::Slider::new(&mut self.roof_cfg.pitch_deg, 15.0..=65.0)
+                                .text("Pitch°"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.roof_cfg.overhang, 0.0..=40.0)
+                                .text("Overhang"),
+                        );
+                        if self.roof_cfg.style == RoofStyle::Dormer {
+                            ui.add(
+                                egui::Slider::new(&mut self.roof_cfg.dormer_count, 1..=4)
+                                    .text("Dormers"),
+                            );
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut self.roof_cfg.sun_azimuth_deg, 0.0..=360.0)
+                                .text("Sun Az°"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.roof_cfg.sun_elevation_deg, 10.0..=85.0)
+                                .text("Sun El°"),
+                        );
+                        ui.checkbox(&mut self.roof_cfg.snap_to_grid, "Grid");
+                        for (label, col) in [
+                            ("Tile", ColorRgba::new(0.62, 0.31, 0.23, 1.0)),
+                            ("Slate", ColorRgba::new(0.30, 0.36, 0.44, 1.0)),
+                            ("Thatch", ColorRgba::new(0.68, 0.56, 0.34, 1.0)),
+                            ("Timber", ColorRgba::new(0.38, 0.28, 0.20, 1.0)),
+                        ] {
+                            if ui
+                                .selectable_label(self.roof_cfg.color == col, label)
+                                .clicked()
+                            {
+                                self.roof_cfg.color = col;
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            }
 
             // Breadcrumb bar when inside a Group (Enter Group mode)
             if !self.selection.group_stack.is_empty() {
@@ -907,36 +1248,217 @@ impl StudioTabViewer<'_> {
         if let Some(pos) = response.interact_pointer_pos() {
             let world_pt = to_world(pos);
             let shift = ui.input(|i| i.modifiers.shift);
+            let alt = ui.input(|i| i.modifiers.alt);
             match self.app.tool {
                 ActiveTool::Select => {
                     self.handle_select_tool(&response, world_pt, shift, hit_tol, handle_tol, zoom);
                 }
-                ActiveTool::DrawWall => {
-                    if response.clicked_by(egui::PointerButton::Primary) {
-                        if let Some(start) = self.app.pending_wall_start.take() {
-                            let layer = self.app.effective_draw_layer();
-                            let id = self.app.arena.insert(
-                                layer,
-                                self.app.active_level.bit(),
-                                EntityPayload::Wall(WallEntity {
-                                    a: start,
-                                    b: world_pt,
-                                    sight: SenseBlock::Opaque,
-                                    light: SenseBlock::Opaque,
-                                    sound: SenseBlock::Opaque,
-                                    blocks_move: true,
-                                    direction: WallDirection::Both,
-                                }),
-                                true,
-                            );
-                            self.app.selection.selected = vec![id];
-                            self.app.status_message =
-                                "Added wall segment (Ctrl+Z to undo)".to_string();
-                        } else {
-                            self.app.pending_wall_start = Some(world_pt);
-                            self.app.status_message =
-                                "Click second point to finish wall (Esc to cancel)".to_string();
+                ActiveTool::FloorShape => {
+                    let pt = if self.app.floor_cfg.snap_to_grid && !alt {
+                        snap_to_grid_point(world_pt, self.app.scene.grid.safe_cell_size(), 2)
+                    } else {
+                        world_pt
+                    };
+                    match self.app.floor_cfg.shape {
+                        FloorShapeKind::Rectangle | FloorShapeKind::Circle => {
+                            if response.drag_started_by(egui::PointerButton::Primary) {
+                                self.app.floor_drag = Some((pt, pt));
+                            } else if response.dragged_by(egui::PointerButton::Primary)
+                                && let Some((start, _)) = self.app.floor_drag
+                            {
+                                self.app.floor_drag = Some((start, pt));
+                            } else if response.drag_stopped_by(egui::PointerButton::Primary)
+                                && let Some((start, end)) = self.app.floor_drag.take()
+                            {
+                                let maybe_poly = match self.app.floor_cfg.shape {
+                                    FloorShapeKind::Rectangle => make_floor_rect(start, end, shift),
+                                    FloorShapeKind::Circle => make_floor_circle(start, end),
+                                    FloorShapeKind::Polygon => None,
+                                };
+                                if let Some(poly) = maybe_poly {
+                                    self.app.commit_floor_polygon(poly);
+                                }
+                            }
                         }
+                        FloorShapeKind::Polygon => {
+                            if response.double_clicked_by(egui::PointerButton::Primary) {
+                                if self.app.floor_poly_pts.len() >= 3 {
+                                    let pts = std::mem::take(&mut self.app.floor_poly_pts);
+                                    self.app.commit_floor_polygon(Polygon2D::from_exterior(pts));
+                                }
+                            } else if response.clicked_by(egui::PointerButton::Primary) {
+                                // Closing by clicking back onto the first vertex
+                                if self.app.floor_poly_pts.len() >= 3
+                                    && self.app.floor_poly_pts[0].distance(pt) <= hit_tol * 1.4
+                                {
+                                    let pts = std::mem::take(&mut self.app.floor_poly_pts);
+                                    self.app.commit_floor_polygon(Polygon2D::from_exterior(pts));
+                                } else {
+                                    self.app.floor_poly_pts.push(pt);
+                                    self.app.status_message = format!(
+                                        "Floor polygon: {} vertices (click first point, double-click, or Enter to finish)",
+                                        self.app.floor_poly_pts.len()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                ActiveTool::DrawWall => {
+                    if response.clicked_by(egui::PointerButton::Secondary)
+                        && self.app.pending_wall_start.take().is_some()
+                    {
+                        self.app.status_message = "Finished wall chain".to_string();
+                    }
+                    match self.app.wall_cfg.mode {
+                        WallToolMode::DrawChain => {
+                            if response.clicked_by(egui::PointerButton::Primary) {
+                                let (snapped, _) = snap_wall_point(
+                                    &self.app.arena,
+                                    &self.app.scene,
+                                    self.app.active_level,
+                                    world_pt,
+                                    self.app.wall_cfg.snap_endpoints && !alt,
+                                    self.app.wall_cfg.snap_grid && !alt,
+                                    14.0 / zoom,
+                                );
+                                if let Some(start) = self.app.pending_wall_start {
+                                    let layer = self.app.effective_draw_layer();
+                                    let res = insert_wall_with_topology(
+                                        &mut self.app.arena,
+                                        &self.app.scene,
+                                        self.app.active_level,
+                                        layer,
+                                        (start, snapped),
+                                        &self.app.wall_cfg,
+                                    );
+                                    if !res.resulting_walls.is_empty() {
+                                        self.app.selection.selected = res.resulting_walls.clone();
+                                        self.app.pending_wall_start =
+                                            if shift { None } else { Some(snapped) };
+                                        self.app.status_message = format!(
+                                            "Wall added (split: {}, merged: {}) — click next point or Esc/Right-Click to end chain",
+                                            res.split_existing, res.merged_count
+                                        );
+                                    }
+                                } else {
+                                    self.app.pending_wall_start = Some(snapped);
+                                    self.app.status_message =
+                                        "Wall chain started — click next vertex (Esc or Right-Click to finish)"
+                                            .to_string();
+                                }
+                            }
+                        }
+                        WallToolMode::SplitSegment => {
+                            if response.clicked_by(egui::PointerButton::Primary) {
+                                if let Some((id1, id2)) = split_wall_at_point(
+                                    &mut self.app.arena,
+                                    &self.app.scene,
+                                    self.app.active_level,
+                                    world_pt,
+                                    hit_tol * 1.4,
+                                ) {
+                                    self.app.selection.selected = vec![id1, id2];
+                                    self.app.status_message =
+                                        "Split wall segment into 2 clean walls (Ctrl+Z to undo)"
+                                            .to_string();
+                                } else {
+                                    self.app.status_message =
+                                        "Click the interior of a wall segment to split it"
+                                            .to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                ActiveTool::Portal => {
+                    let snap_radius = 22.0 / zoom;
+                    // Drag creates a custom-angle freestanding portal; click snaps to wall or places freestanding
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        self.app.portal_free_drag = Some((world_pt, world_pt));
+                    } else if response.dragged_by(egui::PointerButton::Primary)
+                        && let Some((start, _)) = self.app.portal_free_drag
+                    {
+                        self.app.portal_free_drag = Some((start, world_pt));
+                    } else if response.drag_stopped_by(egui::PointerButton::Primary)
+                        && let Some((start, end)) = self.app.portal_free_drag.take()
+                    {
+                        if start.distance(end) >= 16.0 {
+                            let layer = self.app.effective_draw_layer();
+                            let preview = PortalPreview::Freestanding { a: start, b: end };
+                            let pid = place_portal_atomic(
+                                &mut self.app.arena,
+                                self.app.active_level,
+                                layer,
+                                &preview,
+                                self.app.portal_cfg.kind,
+                                self.app.portal_cfg.initial_state,
+                            );
+                            self.app.selection.selected = vec![pid];
+                            self.app.status_message =
+                                "Placed freestanding portal (Ctrl+Z to undo)".to_string();
+                        }
+                    } else if response.clicked_by(egui::PointerButton::Primary) {
+                        let preview = compute_portal_preview(
+                            &self.app.arena,
+                            &self.app.scene,
+                            self.app.active_level,
+                            world_pt,
+                            &self.app.portal_cfg,
+                            snap_radius,
+                        );
+                        let snapped = matches!(preview, PortalPreview::Snapped { .. });
+                        let layer = self.app.effective_draw_layer();
+                        let pid = place_portal_atomic(
+                            &mut self.app.arena,
+                            self.app.active_level,
+                            layer,
+                            &preview,
+                            self.app.portal_cfg.kind,
+                            self.app.portal_cfg.initial_state,
+                        );
+                        self.app.selection.selected = vec![pid];
+                        self.app.status_message = if snapped {
+                            format!(
+                                "Snapped {:?} onto wall and carved opening (Ctrl+Z to undo)",
+                                self.app.portal_cfg.kind
+                            )
+                        } else {
+                            format!(
+                                "Placed freestanding {:?} (Ctrl+Z to undo)",
+                                self.app.portal_cfg.kind
+                            )
+                        };
+                    }
+                }
+                ActiveTool::Roof => {
+                    let pt = if self.app.roof_cfg.snap_to_grid && !alt {
+                        snap_to_grid_point(world_pt, self.app.scene.grid.safe_cell_size(), 2)
+                    } else {
+                        world_pt
+                    };
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        self.app.roof_drag = Some((pt, pt));
+                    } else if response.dragged_by(egui::PointerButton::Primary)
+                        && let Some((start, _)) = self.app.roof_drag
+                    {
+                        self.app.roof_drag = Some((start, pt));
+                    } else if response.drag_stopped_by(egui::PointerButton::Primary)
+                        && let Some((start, end)) = self.app.roof_drag.take()
+                        && let Some(roof) = build_roof_entity(start, end, &self.app.roof_cfg)
+                    {
+                        let layer = self.app.effective_draw_layer();
+                        let rid = place_roof_atomic(
+                            &mut self.app.arena,
+                            self.app.active_level,
+                            layer,
+                            roof,
+                        );
+                        self.app.selection.selected = vec![rid];
+                        self.app.status_message = format!(
+                            "Placed {:?} roof with directional sunlight (Ctrl+Z to undo)",
+                            self.app.roof_cfg.style
+                        );
                     }
                 }
                 ActiveTool::PlaceLight => {
@@ -949,7 +1471,7 @@ impl StudioTabViewer<'_> {
                                 position: world_pt,
                                 bright_radius: 220.0,
                                 dim_radius: 420.0,
-                                color: core_schema::ColorRgba::new(1.0, 0.80, 0.45, 1.0),
+                                color: ColorRgba::new(1.0, 0.80, 0.45, 1.0),
                                 intensity: 0.75,
                                 casts_shadows: true,
                             }),
@@ -1010,9 +1532,8 @@ impl StudioTabViewer<'_> {
             let ghost_fill = Color32::from_rgba_unmultiplied(90, 145, 210, 24);
             let ghost_stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 175, 240, 80));
             for fl in &g.floors {
-                if fl.polygon.exterior.len() >= 3 {
-                    let pts: Vec<Pos2> =
-                        fl.polygon.exterior.iter().map(|&p| to_screen(p)).collect();
+                for tri in triangulate_polygon(&fl.polygon) {
+                    let pts = vec![to_screen(tri[0]), to_screen(tri[1]), to_screen(tri[2])];
                     painter.add(egui::Shape::convex_polygon(pts, ghost_fill, Stroke::NONE));
                 }
             }
@@ -1022,20 +1543,38 @@ impl StudioTabViewer<'_> {
             for &(a, b) in &g.portals {
                 painter.line_segment([to_screen(a), to_screen(b)], ghost_stroke);
             }
+            for roof in &g.roofs {
+                let pts: Vec<Pos2> = roof.footprint.iter().map(|&p| to_screen(p)).collect();
+                painter.add(egui::Shape::closed_line(pts, ghost_stroke));
+            }
         }
 
-        // Floors (layer-ordered & opacity-aware)
+        // Floors (concave & hole-aware triangulated fill + subtle perimeter edge)
         for (_, opacity, fl) in &eval.floors {
-            if fl.polygon.exterior.len() >= 3 {
-                let pts: Vec<Pos2> = fl.polygon.exterior.iter().map(|&p| to_screen(p)).collect();
-                let c = fl.color;
-                let fill = Color32::from_rgba_unmultiplied(
-                    (c.r * 255.0) as u8,
-                    (c.g * 255.0) as u8,
-                    (c.b * 255.0) as u8,
-                    (c.a * *opacity * 255.0) as u8,
-                );
+            let c = fl.color;
+            let fill = Color32::from_rgba_unmultiplied(
+                (c.r * 255.0) as u8,
+                (c.g * 255.0) as u8,
+                (c.b * 255.0) as u8,
+                (c.a * *opacity * 255.0) as u8,
+            );
+            for tri in triangulate_polygon(&fl.polygon) {
+                let pts = vec![to_screen(tri[0]), to_screen(tri[1]), to_screen(tri[2])];
                 painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+            }
+            let edge_stroke = Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(180, 185, 200, (*opacity * 65.0) as u8),
+            );
+            if fl.polygon.exterior.len() >= 3 {
+                let ring: Vec<Pos2> = fl.polygon.exterior.iter().map(|&p| to_screen(p)).collect();
+                painter.add(egui::Shape::closed_line(ring, edge_stroke));
+            }
+            for hole in &fl.polygon.holes {
+                if hole.len() >= 3 {
+                    let ring: Vec<Pos2> = hole.iter().map(|&p| to_screen(p)).collect();
+                    painter.add(egui::Shape::closed_line(ring, edge_stroke));
+                }
             }
         }
 
@@ -1157,21 +1696,47 @@ impl StudioTabViewer<'_> {
             painter.line_segment([to_screen(*a), to_screen(*b)], stroke);
         }
 
-        // Portals / Doors
+        // Portals / Doors & Windows
         for (_, opacity, portal) in &eval.portals {
             let a = (*opacity * 255.0) as u8;
-            let color = match portal.state {
-                DoorState::Open => Color32::from_rgba_unmultiplied(80, 215, 130, a),
-                DoorState::Locked => Color32::from_rgba_unmultiplied(220, 140, 45, a),
-                DoorState::SecretClosed => Color32::from_rgba_unmultiplied(175, 115, 235, a),
-                _ => Color32::from_rgba_unmultiplied(235, 90, 90, a),
+            let color = match (portal.kind, portal.state) {
+                (PortalKind::Window, DoorState::Open) => {
+                    Color32::from_rgba_unmultiplied(130, 235, 255, a)
+                }
+                (PortalKind::Window, _) => Color32::from_rgba_unmultiplied(95, 190, 245, a),
+                (PortalKind::Door, DoorState::Open) => {
+                    Color32::from_rgba_unmultiplied(80, 215, 130, a)
+                }
+                (PortalKind::Door, DoorState::Locked) => {
+                    Color32::from_rgba_unmultiplied(220, 140, 45, a)
+                }
+                (PortalKind::Door, DoorState::SecretClosed) => {
+                    Color32::from_rgba_unmultiplied(175, 115, 235, a)
+                }
+                (PortalKind::Door, _) => Color32::from_rgba_unmultiplied(235, 90, 90, a),
             };
-            painter.line_segment(
-                [to_screen(portal.a), to_screen(portal.b)],
-                Stroke::new(5.0, color),
-            );
+            let sa = to_screen(portal.a);
+            let sb = to_screen(portal.b);
+            painter.line_segment([sa, sb], Stroke::new(5.0, color));
+            if portal.kind == PortalKind::Window {
+                painter.line_segment(
+                    [sa, sb],
+                    Stroke::new(1.5, Color32::from_rgba_unmultiplied(235, 250, 255, a)),
+                );
+            }
             let mid = to_screen((portal.a + portal.b) * 0.5);
-            painter.circle_filled(mid, 6.0, color);
+            painter.circle_filled(mid, 5.5, color);
+        }
+
+        // Architectural Roofs (directional cast shadow + Lambertian sunlit facets + ridges/creases)
+        for item in &eval.roofs {
+            paint_evaluated_roof(
+                &painter,
+                &to_screen,
+                &item.evaluated,
+                item.roof.color,
+                item.layer_opacity,
+            );
         }
 
         // Tokens
@@ -1196,17 +1761,15 @@ impl StudioTabViewer<'_> {
             );
         }
 
-        // Pending Wall rubber-band preview
-        if let Some(start) = self.app.pending_wall_start
-            && let Some(hover) = response.hover_pos()
-        {
-            painter.line_segment(
-                [to_screen(start), hover],
-                Stroke::new(2.0, Color32::from_rgb(255, 220, 110)),
-            );
-        }
-
         // --- EDITOR OVERLAY PASS (structurally isolated from exports) ---
+        self.paint_tool_previews(
+            &painter,
+            &to_screen,
+            &to_world,
+            response.hover_pos(),
+            ui.input(|i| i.modifiers),
+            zoom,
+        );
         self.paint_selection_gizmos(&painter, &to_screen, zoom);
 
         // Active ruler overlay
@@ -1631,6 +2194,173 @@ impl StudioTabViewer<'_> {
         }
     }
 
+    fn paint_tool_previews(
+        &self,
+        painter: &egui::Painter,
+        to_screen: &impl Fn(Vec2) -> Pos2,
+        to_world: &impl Fn(Pos2) -> Vec2,
+        hover_pos: Option<Pos2>,
+        modifiers: egui::Modifiers,
+        zoom: f32,
+    ) {
+        let shift = modifiers.shift;
+        let alt = modifiers.alt;
+        let hover_world = hover_pos.map(to_world);
+        match self.app.tool {
+            ActiveTool::FloorShape => {
+                let (fill, stroke_col) = match self.app.floor_cfg.mode {
+                    FloorBoolMode::Union => (
+                        Color32::from_rgba_unmultiplied(80, 220, 145, 55),
+                        Color32::from_rgb(95, 235, 160),
+                    ),
+                    FloorBoolMode::Subtract => (
+                        Color32::from_rgba_unmultiplied(235, 85, 85, 55),
+                        Color32::from_rgb(245, 105, 105),
+                    ),
+                };
+                if let Some((start, cur)) = self.app.floor_drag {
+                    let preview_poly = match self.app.floor_cfg.shape {
+                        FloorShapeKind::Rectangle => make_floor_rect(start, cur, shift),
+                        FloorShapeKind::Circle => make_floor_circle(start, cur),
+                        FloorShapeKind::Polygon => None,
+                    };
+                    if let Some(poly) = preview_poly {
+                        for tri in triangulate_polygon(&poly) {
+                            let pts = vec![to_screen(tri[0]), to_screen(tri[1]), to_screen(tri[2])];
+                            painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+                        }
+                        let ring: Vec<Pos2> = poly.exterior.iter().map(|&p| to_screen(p)).collect();
+                        painter.add(egui::Shape::closed_line(ring, Stroke::new(2.0, stroke_col)));
+                    }
+                } else if self.app.floor_cfg.shape == FloorShapeKind::Polygon
+                    && !self.app.floor_poly_pts.is_empty()
+                {
+                    let mut pts: Vec<Pos2> = self
+                        .app
+                        .floor_poly_pts
+                        .iter()
+                        .map(|&p| to_screen(p))
+                        .collect();
+                    if let Some(hw) = hover_world {
+                        let pt = if self.app.floor_cfg.snap_to_grid && !alt {
+                            snap_to_grid_point(hw, self.app.scene.grid.safe_cell_size(), 2)
+                        } else {
+                            hw
+                        };
+                        pts.push(to_screen(pt));
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(2.0, stroke_col)));
+                    for &p in &self.app.floor_poly_pts {
+                        painter.circle_filled(to_screen(p), 4.5, stroke_col);
+                    }
+                }
+            }
+            ActiveTool::DrawWall => {
+                if let Some(hw) = hover_world {
+                    match self.app.wall_cfg.mode {
+                        WallToolMode::DrawChain => {
+                            let (snapped, is_ep) = snap_wall_point(
+                                &self.app.arena,
+                                &self.app.scene,
+                                self.app.active_level,
+                                hw,
+                                self.app.wall_cfg.snap_endpoints && !alt,
+                                self.app.wall_cfg.snap_grid && !alt,
+                                14.0 / zoom,
+                            );
+                            let sp = to_screen(snapped);
+                            if let Some(start) = self.app.pending_wall_start {
+                                painter.line_segment(
+                                    [to_screen(start), sp],
+                                    Stroke::new(2.5, Color32::from_rgb(255, 220, 110)),
+                                );
+                            }
+                            if is_ep {
+                                painter.circle_stroke(
+                                    sp,
+                                    7.5,
+                                    Stroke::new(2.0, Color32::from_rgb(255, 215, 70)),
+                                );
+                            } else if self.app.wall_cfg.snap_grid && !alt {
+                                painter.circle_filled(sp, 3.5, Color32::from_rgb(90, 220, 255));
+                            }
+                        }
+                        WallToolMode::SplitSegment => {
+                            let tol = 14.0 / zoom;
+                            let mut best: Option<(f32, Vec2)> = None;
+                            for rec in self.app.arena.active_on_level(self.app.active_level.bit()) {
+                                if !self
+                                    .app
+                                    .scene
+                                    .is_layer_editable(rec.layer_id, self.app.active_level)
+                                {
+                                    continue;
+                                }
+                                if let EntityPayload::Wall(w) = &rec.payload {
+                                    let len = w.a.distance(w.b);
+                                    let proj = project_point_on_segment(hw, w.a, w.b);
+                                    if proj.distance <= tol
+                                        && proj.t * len >= 6.0
+                                        && (1.0 - proj.t) * len >= 6.0
+                                        && best.is_none_or(|(bd, _)| proj.distance < bd)
+                                    {
+                                        best = Some((proj.distance, proj.point));
+                                    }
+                                }
+                            }
+                            if let Some((_, pt)) = best {
+                                let sp = to_screen(pt);
+                                painter.circle_stroke(
+                                    sp,
+                                    7.0,
+                                    Stroke::new(2.0, Color32::from_rgb(255, 110, 90)),
+                                );
+                                painter.circle_filled(sp, 3.0, Color32::from_rgb(255, 220, 120));
+                            }
+                        }
+                    }
+                }
+            }
+            ActiveTool::Portal => {
+                if let Some((a, b)) = self.app.portal_free_drag {
+                    painter.line_segment(
+                        [to_screen(a), to_screen(b)],
+                        Stroke::new(5.0, Color32::from_rgba_unmultiplied(120, 220, 255, 210)),
+                    );
+                } else if let Some(hw) = hover_world {
+                    let preview = compute_portal_preview(
+                        &self.app.arena,
+                        &self.app.scene,
+                        self.app.active_level,
+                        hw,
+                        &self.app.portal_cfg,
+                        22.0 / zoom,
+                    );
+                    let (pa, pb) = preview.endpoints();
+                    let col = match &preview {
+                        PortalPreview::Snapped { .. } => {
+                            Color32::from_rgba_unmultiplied(95, 240, 165, 220)
+                        }
+                        PortalPreview::Freestanding { .. } => {
+                            Color32::from_rgba_unmultiplied(110, 200, 255, 200)
+                        }
+                    };
+                    painter.line_segment([to_screen(pa), to_screen(pb)], Stroke::new(5.5, col));
+                    painter.circle_filled(to_screen((pa + pb) * 0.5), 5.0, col);
+                }
+            }
+            ActiveTool::Roof => {
+                if let Some((start, end)) = self.app.roof_drag
+                    && let Some(roof) = build_roof_entity(start, end, &self.app.roof_cfg)
+                {
+                    let eval_roof = evaluate_roof(roof.to_params());
+                    paint_evaluated_roof(painter, to_screen, &eval_roof, roof.color, 0.72);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn draw_layers_and_levels(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // --- MULTI-LEVEL MANAGER ---
@@ -1948,6 +2678,18 @@ impl StudioTabViewer<'_> {
                 }
             }
             EntityPayload::Portal(p) => {
+                egui::ComboBox::from_label("Kind")
+                    .selected_text(format!("{:?}", p.kind))
+                    .show_ui(ui, |ui| {
+                        for k in [PortalKind::Door, PortalKind::Window] {
+                            if ui
+                                .selectable_value(&mut p.kind, k, format!("{k:?}"))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
                 egui::ComboBox::from_label("Door State")
                     .selected_text(format!("{:?}", p.state))
                     .show_ui(ui, |ui| {
@@ -1965,6 +2707,11 @@ impl StudioTabViewer<'_> {
                             }
                         }
                     });
+                ui.label(if p.freestanding {
+                    "Placement: Freestanding"
+                } else {
+                    "Placement: Wall-Snapped"
+                });
                 if ui.button("Toggle Open / Closed").clicked() {
                     p.state = match p.state {
                         DoorState::Open => DoorState::Closed,
@@ -2018,7 +2765,93 @@ impl StudioTabViewer<'_> {
                 }
             }
             EntityPayload::Floor(f) => {
-                ui.label(format!("Vertices: {}", f.polygon.exterior.len()));
+                ui.label(format!(
+                    "Exterior Vertices: {} | Holes: {}",
+                    f.polygon.exterior.len(),
+                    f.polygon.holes.len()
+                ));
+                ui.label(format!("Net Area: {:.0} px²", f.polygon.area()));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Fill:");
+                    for (label, col) in [
+                        ("Stone", ColorRgba::new(0.24, 0.23, 0.27, 1.0)),
+                        ("Wood", ColorRgba::new(0.36, 0.25, 0.17, 1.0)),
+                        ("Marble", ColorRgba::new(0.46, 0.48, 0.52, 1.0)),
+                        ("Earth", ColorRgba::new(0.27, 0.22, 0.18, 1.0)),
+                    ] {
+                        if ui.selectable_label(f.color == col, label).clicked() {
+                            f.color = col;
+                            changed = true;
+                        }
+                    }
+                });
+            }
+            EntityPayload::Roof(r) => {
+                egui::ComboBox::from_label("Roof Style")
+                    .selected_text(format!("{:?}", r.style))
+                    .show_ui(ui, |ui| {
+                        for st in RoofStyle::ALL {
+                            if ui
+                                .selectable_value(&mut r.style, st, format!("{st:?}"))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                if ui
+                    .add(egui::Slider::new(&mut r.pitch_deg, 15.0..=65.0).text("Pitch°"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut r.overhang, 0.0..=40.0).text("Overhang px"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if r.style == RoofStyle::Dormer
+                    && ui
+                        .add(egui::Slider::new(&mut r.dormer_count, 1..=4).text("Dormers"))
+                        .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut r.sun_azimuth_deg, 0.0..=360.0).text("Sun Az°"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut r.sun_elevation_deg, 10.0..=85.0).text("Sun El°"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                let mut rot_deg = r.rotation_rad.to_degrees();
+                if ui
+                    .add(egui::Slider::new(&mut rot_deg, -180.0..=180.0).text("Rotation°"))
+                    .changed()
+                {
+                    r.rotation_rad = rot_deg.to_radians();
+                    changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Material:");
+                    for (label, col) in [
+                        ("Tile", ColorRgba::new(0.62, 0.31, 0.23, 1.0)),
+                        ("Slate", ColorRgba::new(0.30, 0.36, 0.44, 1.0)),
+                        ("Thatch", ColorRgba::new(0.68, 0.56, 0.34, 1.0)),
+                        ("Timber", ColorRgba::new(0.38, 0.28, 0.20, 1.0)),
+                    ] {
+                        if ui.selectable_label(r.color == col, label).clicked() {
+                            r.color = col;
+                            changed = true;
+                        }
+                    }
+                });
             }
             _ => {}
         }
@@ -2099,5 +2932,73 @@ impl StudioTabViewer<'_> {
                 self.app.status_message = format!("Restored snapshot '{name}'");
             }
         }
+    }
+}
+
+/// Paints an evaluated architectural roof (cast directional shadow, sunlit facets, creases, ridges).
+fn paint_evaluated_roof(
+    painter: &egui::Painter,
+    to_screen: &impl Fn(Vec2) -> Pos2,
+    roof: &core_geom::EvaluatedRoof,
+    base_color: ColorRgba,
+    layer_opacity: f32,
+) {
+    let alpha = layer_opacity.clamp(0.0, 1.0);
+    // 1. Directional ground cast shadow
+    if roof.shadow_polygon.len() >= 3 {
+        let shadow_pts: Vec<Pos2> = roof.shadow_polygon.iter().map(|&p| to_screen(p)).collect();
+        painter.add(egui::Shape::convex_polygon(
+            shadow_pts,
+            Color32::from_rgba_unmultiplied(10, 12, 18, (95.0 * alpha) as u8),
+            Stroke::NONE,
+        ));
+    }
+
+    // 2. Shaded roof facets (base slopes first, projecting dormers on top)
+    let facet_edge = Stroke::new(
+        1.0,
+        Color32::from_rgba_unmultiplied(20, 18, 16, (120.0 * alpha) as u8),
+    );
+    for facet in &roof.facets {
+        if facet.vertices.len() < 3 {
+            continue;
+        }
+        let shaded = shade_roof_color(base_color, facet.light_factor, alpha);
+        let fill = Color32::from_rgba_unmultiplied(
+            (shaded.r * 255.0) as u8,
+            (shaded.g * 255.0) as u8,
+            (shaded.b * 255.0) as u8,
+            (shaded.a * 255.0) as u8,
+        );
+        let pts: Vec<Pos2> = facet.vertices.iter().map(|&p| to_screen(p)).collect();
+        painter.add(egui::Shape::convex_polygon(pts, fill, facet_edge));
+    }
+
+    // 3. Outer eave border
+    let eave_pts: Vec<Pos2> = roof.footprint.iter().map(|&p| to_screen(p)).collect();
+    painter.add(egui::Shape::closed_line(
+        eave_pts,
+        Stroke::new(
+            2.0,
+            Color32::from_rgba_unmultiplied(30, 26, 22, (220.0 * alpha) as u8),
+        ),
+    ));
+
+    // 4. Hip & valley structural creases
+    let crease_stroke = Stroke::new(
+        1.6,
+        Color32::from_rgba_unmultiplied(245, 225, 195, (145.0 * alpha) as u8),
+    );
+    for &(a, b) in &roof.crease_lines {
+        painter.line_segment([to_screen(a), to_screen(b)], crease_stroke);
+    }
+
+    // 5. Highlighted roof ridge crests
+    let ridge_stroke = Stroke::new(
+        2.6,
+        Color32::from_rgba_unmultiplied(255, 240, 210, (225.0 * alpha) as u8),
+    );
+    for &(a, b) in &roof.ridge_lines {
+        painter.line_segment([to_screen(a), to_screen(b)], ridge_stroke);
     }
 }
