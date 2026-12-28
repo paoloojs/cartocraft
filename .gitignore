@@ -1,0 +1,26 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# Web / WASM / Node
+node_modules/
+dist/
+pkg/
+.trunk/
+*.wasm.map
+
+# Local caches & SQLite runtime artifacts
+*.db
+*.db-shm
+*.db-wal
+.cache/
+
+# OS & IDEs
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

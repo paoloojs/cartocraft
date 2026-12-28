@@ -1,0 +1,20 @@
+#![forbid(unsafe_code)]
+//! Unified multi-scale data model for CartoCraft and CartoCraft VTT.
+//!
+//! Supports hierarchical Atlases (`.catlas`), multi-level tactical & overland
+//! Scenes (`.cmap`), five composable layer types, GPU sheet effects, unified
+//! regions/templates, and synced vs. local entity separation.
+
+pub mod atlas;
+pub mod entities;
+pub mod ids;
+
+pub use atlas::{
+    AtlasDocument, BlendMode, DetailLink, LayerDoc, LayerKind, LevelDoc, ScaleMode, SceneDocument,
+    SheetEffect,
+};
+pub use entities::{
+    ColorRgba, EntityPayload, FloorPolyEntity, LabelEntity, LightEntity, PathEntity, PortalEntity,
+    RegionEntity, RegionShape, StampEntity, SyncScope, TerritoryEntity, TokenEntity, WallEntity,
+};
+pub use ids::{AssetId, EntityId, GenId, LayerId, LevelId, PackId, SceneId};

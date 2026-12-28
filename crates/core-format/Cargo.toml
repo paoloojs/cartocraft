@@ -1,0 +1,16 @@
+[package]
+name = "core-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+core-geom.workspace = true
+core-math.workspace = true
+core-schema.workspace = true
+glam.workspace = true
+lz4_flex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

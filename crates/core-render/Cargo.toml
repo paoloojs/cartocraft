@@ -1,0 +1,14 @@
+[package]
+name = "core-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+core-geom.workspace = true
+core-history.workspace = true
+core-math.workspace = true
+core-schema.workspace = true
+glam.workspace = true
+serde.workspace = true
