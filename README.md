@@ -73,6 +73,10 @@ cargo run -p cartocraft --release
 - **[AGENTS.md](./AGENTS.md)** — Mandatory technical, legal, privacy, and verification constitution for all AI agents working on this repository.
 - **[CONTRIBUTING.md](./CONTRIBUTING.md)** — How to contribute, clean-room IP requirements, PR checklist, and coding conventions.
 - **[ROADMAP.md](./ROADMAP.md)** — Detailed phased roadmap from Phase 0/1 Vertical Slice through full Map Editor & VTT ecosystem parity.
+- **Architectural Reference Specs (`docs/`):**
+  - **[docs/mvcc-history.md](./docs/mvcc-history.md)** — `MvccArena` generational transactions, staged drags, named snapshots, and `DirtyRectHistory` / `RasterSurfaceHistory` LZ4 brush undo (including `CaveBrush` Marching Squares wall re-sync).
+  - **[docs/formats-cmap-uvtt.md](./docs/formats-cmap-uvtt.md)** — `.cmap` container layout, versioning, atomic save protocol, and `.dd2vtt` (Universal VTT) interchange mapping & limitations.
+  - **[docs/render-pipeline.md](./docs/render-pipeline.md)** — `core-render` scene evaluation, WebGL2-safe WGSL shaders, `ViewportGpuCallback` revision-tracked uploads, `AsyncTextureWorker` + `LruTextureBudget` streaming, and export-safe isolation.
 
 ---
 

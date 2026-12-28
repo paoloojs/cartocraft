@@ -45,7 +45,7 @@ Level 5 (Apps):        apps/*          -> core-*
 ```
 
 - **FORBIDDEN:** Reverse dependencies, circular crate links, or importing UI frameworks (`egui`, `eframe`, `axum`, `web-sys`) inside `core-math`, `core-geom`, `core-schema`, `core-history`, `core-format`, `core-dice`, or `core-procgen`.
-- **Thin App Shells:** `apps/cartocraft`, `apps/cartocraft-server`, and `apps/cartocraft-web` MUST contain only UI wiring, platform lifecycle, and I/O glue. All domain logic, math, rendering, and persistence rules belong in `crates/core-*`.
+- **Thin App Shells:** `apps/cartocraft`, `apps/cartocraft-server`, and `apps/cartocraft-web` MUST contain only UI wiring, platform lifecycle, and I/O glue. All domain logic, math, rendering, and persistence rules belong in `crates/core-*` (see `apps/cartocraft/AGENTS.md`).
 
 ### 3.2 Cross-Platform & WebAssembly Parity Law
 - Every `core-*` crate and `apps/cartocraft` MUST compile cleanly for BOTH native targets (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) AND **`wasm32-unknown-unknown`**.
@@ -61,8 +61,8 @@ Level 5 (Apps):        apps/*          -> core-*
 
 ## 4. Data Integrity, Determinism & Undo/Redo Invariants
 
-1. **Mandatory History Gate:** No tool, generator, or UI action may mutate live map entities or raster masks without going through `core-history` (`MvccArena` for vector entities, `DirtyRectHistory` for raster layers). Every user action — including vertex edits, procedural generation, and bulk transforms — MUST be undoable and redoable deterministically.
-2. **Exact Integer Geometry:** All 2D polygon boolean operations (`Union`, `Difference`, `Intersection`, `Xor`) inside `core-geom` MUST execute in fixed-point integer coordinates (`i64`) before converting to `f32` GPU vertex buffers, preventing floating-point self-intersection degeneracies.
+1. **Mandatory History Gate:** No tool, generator, or UI action may mutate live map entities or raster masks without going through `core-history` (`MvccArena` for vector entities, `DirtyRectHistory` for raster layers; see `crates/core-history/AGENTS.md`). Every user action — including vertex edits, procedural generation, and bulk transforms — MUST be undoable and redoable deterministically.
+2. **Exact Integer Geometry:** All 2D polygon boolean operations (`Union`, `Difference`, `Intersection`, `Xor`) inside `core-geom` MUST execute in fixed-point integer coordinates (`i64`) before converting to `f32` GPU vertex buffers, preventing floating-point self-intersection degeneracies (see `crates/core-geom/AGENTS.md`).
 3. **Atomic Persistence:** Every file save on native platforms (`.cmap`, `.catlas`, `.cpack`, preferences, SQLite checkpoints) MUST write to a sibling temporary file, flush via `sync_all()`, and atomically replace the target path. Never truncate or overwrite a user's map file in place.
 4. **Export-Safe Rendering:** Editor gizmos (selection boxes, vertex handles, snap guides, light attenuation rings) MUST render in a separate overlay pass that is structurally unreachable from `TiledExportRenderer`, guaranteeing editor widgets can never leak into exported maps.
 
@@ -80,6 +80,11 @@ Level 5 (Apps):        apps/*          -> core-*
    - `cargo clippy --workspace --all-targets -- -D warnings` MUST pass with zero warnings.
    - Do **NOT** suppress warnings with `#[allow(clippy::...)]` unless accompanied by a single-line comment justifying the technical necessity.
 4. **Documentation:** Every `pub` module, struct, enum, trait, and function in `core-*` MUST carry `///` rustdoc documentation stating its contract, invariants, and coordinate/unit conventions (e.g., pixels vs. world units vs. grid cells).
+5. **Anti-God-File & Modularity Law:**
+   - **File Size Budget:** Every `.rs` source file MUST target a soft cap of **400 lines (~15 KB)**, with **500 lines** as the absolute ceiling.
+   - **Mechanical CI Enforcement:** `.github/workflows/ci.yml` enforces the 500-line ceiling across all `crates/` and `apps/` `.rs` files; only the temporary `GRANDFATHERED` allowlist is exempted while being incrementally refactored down (never add new files to `GRANDFATHERED`).
+   - **Extraction-First Rule:** No agent may add new features to any `.rs` file already exceeding **500 lines** without first extracting a cohesive submodule (or obtaining explicit human maintainer approval).
+   - **UI Separation (`apps/*`):** Application shells MUST strictly separate: application state, keyboard/shortcut routing, native I/O dialogs, viewport input handling, viewport painting, and individual dock panels (`layers`, `inspector`, `assets`, `history`) — see `apps/cartocraft/AGENTS.md`.
 
 ---
 
@@ -102,11 +107,14 @@ Level 5 (Apps):        apps/*          -> core-*
 
 Every AI agent working on this repository MUST follow this exact execution loop:
 
-1. **Read Before Writing:** Always inspect existing module code, `Cargo.toml`, `ROADMAP.md`, and this `AGENTS.md` before proposing or applying edits. Never guess struct fields, function signatures, or crate versions.
+1. **Read Before Writing:** Always inspect existing module code, `Cargo.toml`, `ROADMAP.md`, this root `AGENTS.md`, any scoped local `AGENTS.md` in the crate or app being edited (`apps/cartocraft/AGENTS.md`, `crates/core-geom/AGENTS.md`, `crates/core-history/AGENTS.md`), and the relevant architectural reference spec in `docs/` (`docs/mvcc-history.md`, `docs/formats-cmap-uvtt.md`, `docs/render-pipeline.md`) before proposing or applying edits. Never guess struct fields, function signatures, or crate versions.
 2. **Minimal, Focused Diffs:** Keep changes scoped to the active milestone. Do not perform unrequested sweeping refactors, dependency upgrades, or unrelated formatting changes across untouched files.
-3. **Test-Driven Verification:**
+3. **Test-Driven Verification & Anti-Regression Law:**
+   - **Test Integrity (Zero Weakening):** **FORBIDDEN:** Deleting, weakening, ignoring (`#[ignore]`), or loosening assertions in existing tests to make CI pass. If a test fails, fix the implementation — or escalate to the human maintainer if the specification genuinely changed.
    - Every bug fix MUST include a regression test reproducing the bug before/with the fix.
    - Every new geometry, MVCC history, format parser, or sync protocol feature MUST include deterministic unit tests (and property tests where combinatorial edge cases exist).
+   - **Golden & Integration Suite:** Every pure-logic crate (`core-geom`, `core-format`, `core-history`, `core-math`) MUST maintain deterministic integration/golden tests in `tests/` covering edge cases and serialization round-trips.
+   - **Behavior-Preserving Refactors:** Structural splits and refactoring tasks MUST be strictly behavior-preserving (zero functional or behavioral changes mixed into structural refactors).
    - **Mandatory Pre-Completion Gate:** Before declaring ANY coding task complete, the agent MUST execute and verify passing output for ALL four commands:
      1. `cargo fmt --all -- --check`
      2. `cargo clippy --workspace --all-targets -- -D warnings`
