@@ -6,5 +6,5 @@
 pub mod mvcc;
 pub mod raster;
 
-pub use mvcc::{HistoryError, MvccArena, NamedSnapshot, VersionedRecord};
+pub use mvcc::{HistoryError, MvccArena, MvccTx, NamedSnapshot, VersionedRecord};
 pub use raster::{DirtyRectHistory, RasterDelta, TILE_SIZE, TileCoord};

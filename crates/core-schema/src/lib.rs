@@ -8,13 +8,16 @@
 pub mod atlas;
 pub mod entities;
 pub mod ids;
+pub mod ops;
 
 pub use atlas::{
-    AtlasDocument, BlendMode, DetailLink, LayerDoc, LayerKind, LevelDoc, ScaleMode, SceneDocument,
-    SheetEffect,
+    AtlasDocument, BlendMode, DetailLink, LayerDoc, LayerKind, LevelDoc, SCHEMA_VERSION, ScaleMode,
+    SceneDocument, SheetEffect,
 };
 pub use entities::{
-    ColorRgba, EntityPayload, FloorPolyEntity, LabelEntity, LightEntity, PathEntity, PortalEntity,
-    RegionEntity, RegionShape, StampEntity, SyncScope, TerritoryEntity, TokenEntity, WallEntity,
+    ColorRgba, EntityPayload, FloorPolyEntity, GroupEntity, LabelEntity, LightEntity, PathEntity,
+    PortalEntity, RegionEntity, RegionShape, StampEntity, SyncScope, TerritoryEntity, TokenEntity,
+    WallEntity,
 };
 pub use ids::{AssetId, EntityId, GenId, LayerId, LevelId, PackId, SceneId};
+pub use ops::{ClipboardBundle, ClipboardEntry, ClipboardGroup, point_to_segment_distance};

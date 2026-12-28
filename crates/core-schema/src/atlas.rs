@@ -127,6 +127,33 @@ pub enum BlendMode {
     Glow,
 }
 
+impl BlendMode {
+    /// Complete ordered list of all 21 compositing blend modes.
+    pub const ALL: [Self; 21] = [
+        Self::Normal,
+        Self::Lighten,
+        Self::Darken,
+        Self::Multiply,
+        Self::Divide,
+        Self::Average,
+        Self::Subtract,
+        Self::Difference,
+        Self::Screen,
+        Self::Exclusion,
+        Self::Overlay,
+        Self::SoftLight,
+        Self::HardLight,
+        Self::ColorDodge,
+        Self::ColorBurn,
+        Self::LinearDodge,
+        Self::LinearBurn,
+        Self::LinearLight,
+        Self::VividLight,
+        Self::PinLight,
+        Self::Glow,
+    ];
+}
+
 /// Non-destructive GPU effect attached to any [`LayerDoc`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SheetEffect {
@@ -218,6 +245,41 @@ pub struct LayerDoc {
     pub effects: Vec<SheetEffect>,
 }
 
+impl LayerDoc {
+    /// Returns the active [`BlendMode`] for this layer (defaults to [`BlendMode::Normal`]).
+    #[must_use]
+    pub fn blend_mode(&self) -> BlendMode {
+        self.effects
+            .iter()
+            .find_map(|e| match e {
+                SheetEffect::Blend { mode, .. } => Some(*mode),
+                _ => None,
+            })
+            .unwrap_or(BlendMode::Normal)
+    }
+
+    /// Sets the compositing [`BlendMode`] for this layer, updating or appending a [`SheetEffect::Blend`].
+    pub fn set_blend_mode(&mut self, mode: BlendMode) {
+        for effect in &mut self.effects {
+            if let SheetEffect::Blend {
+                mode: existing,
+                opacity,
+            } = effect
+            {
+                *existing = mode;
+                *opacity = self.opacity;
+                return;
+            }
+        }
+        if mode != BlendMode::Normal {
+            self.effects.push(SheetEffect::Blend {
+                mode,
+                opacity: self.opacity,
+            });
+        }
+    }
+}
+
 /// A self-contained multi-level scene document (`.cmap`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneDocument {
@@ -306,5 +368,130 @@ impl SceneDocument {
             ],
             entities: Vec::new(),
         }
+    }
+
+    /// Looks up a layer by its stable [`LayerId`].
+    #[must_use]
+    pub fn layer_by_id(&self, id: LayerId) -> Option<&LayerDoc> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    /// Mutably looks up a layer by its stable [`LayerId`].
+    pub fn layer_by_id_mut(&mut self, id: LayerId) -> Option<&mut LayerDoc> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    /// Returns `true` if the layer exists (or is unspecified) and is visible on `level`.
+    #[must_use]
+    pub fn is_layer_visible(&self, id: LayerId, level: LevelId) -> bool {
+        self.layer_by_id(id)
+            .is_none_or(|l| l.visible && (l.levels_mask & level.bit()) != 0)
+    }
+
+    /// Returns `true` if entities on `id` can currently be selected and mutated.
+    #[must_use]
+    pub fn is_layer_editable(&self, id: LayerId, level: LevelId) -> bool {
+        self.layer_by_id(id)
+            .is_none_or(|l| l.visible && !l.locked && (l.levels_mask & level.bit()) != 0)
+    }
+
+    /// Appends a new layer to the top of the Z-stack and returns its allocated [`LayerId`].
+    pub fn add_layer(&mut self, name: impl Into<String>, kind: LayerKind) -> LayerId {
+        let next_id = self.layers.iter().map(|l| l.id.0).max().unwrap_or(0) + 1;
+        let id = LayerId(next_id);
+        self.layers.push(LayerDoc {
+            id,
+            name: name.into(),
+            kind,
+            visible: true,
+            locked: false,
+            opacity: if kind == LayerKind::Grid { 0.35 } else { 1.0 },
+            levels_mask: u64::MAX,
+            effects: Vec::new(),
+        });
+        id
+    }
+
+    /// Removes a layer by ID if more than one layer remains; returns `true` on removal.
+    pub fn remove_layer(&mut self, id: LayerId) -> bool {
+        if self.layers.len() <= 1 {
+            return false;
+        }
+        if let Some(pos) = self.layers.iter().position(|l| l.id == id) {
+            self.layers.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Moves a layer up (`delta > 0`) or down (`delta < 0`) in the Z-stack; returns `true` if moved.
+    pub fn move_layer(&mut self, id: LayerId, delta: isize) -> bool {
+        let Some(pos) = self.layers.iter().position(|l| l.id == id) else {
+            return false;
+        };
+        let target = pos.saturating_add_signed(delta);
+        if target >= self.layers.len() || target == pos {
+            return false;
+        }
+        let item = self.layers.remove(pos);
+        self.layers.insert(target, item);
+        true
+    }
+
+    /// Allocates and appends a new vertical [`LevelDoc`] (up to 64 levels per scene).
+    pub fn add_level(&mut self, name: impl Into<String>) -> Option<LevelId> {
+        let used: u64 = self.levels.iter().fold(0u64, |acc, l| acc | l.id.bit());
+        let free_slot = (0u8..64).find(|&i| (used & (1u64 << i)) == 0)?;
+        let top = self
+            .levels
+            .iter()
+            .map(|l| l.elevation_top)
+            .fold(0.0f32, f32::max);
+        let id = LevelId(free_slot);
+        self.levels.push(LevelDoc {
+            id,
+            name: name.into(),
+            elevation_bottom: top,
+            elevation_top: top + 10.0,
+            ambient_light: ColorRgba::new(0.20, 0.22, 0.30, 1.0),
+        });
+        Some(id)
+    }
+
+    /// Removes a vertical level if at least one other level remains; returns `true` on removal.
+    pub fn remove_level(&mut self, id: LevelId) -> bool {
+        if self.levels.len() <= 1 {
+            return false;
+        }
+        if let Some(pos) = self.levels.iter().position(|l| l.id == id) {
+            self.levels.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_and_level_management_preserves_invariants() {
+        let mut scene = SceneDocument::new_tactical(SceneId(1), "Keep", 1024, 1024);
+        let new_layer = scene.add_layer("Roof Details", LayerKind::Object);
+        assert!(scene.move_layer(new_layer, -1));
+        if let Some(layer) = scene.layer_by_id_mut(new_layer) {
+            layer.set_blend_mode(BlendMode::Multiply);
+            assert_eq!(layer.blend_mode(), BlendMode::Multiply);
+        }
+        assert!(scene.remove_layer(new_layer));
+
+        let upper = scene.add_level("Upper Floor").expect("slot available");
+        assert_eq!(upper, LevelId(1));
+        assert_eq!(scene.levels.len(), 2);
+        assert!(scene.remove_level(upper));
+        assert!(!scene.remove_level(LevelId(0)));
     }
 }

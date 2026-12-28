@@ -7,7 +7,10 @@ pub mod scene_eval;
 pub mod tiled_export;
 
 pub use camera::Camera2D;
-pub use scene_eval::{EvaluatedLight, EvaluatedScene, RenderVertex2D, evaluate_scene};
+pub use scene_eval::{
+    EvaluatedLight, EvaluatedScene, EvaluatedVision, GhostLevelOverlay, RenderVertex2D,
+    evaluate_ghost_level, evaluate_scene, evaluate_scene_filtered,
+};
 pub use tiled_export::{ExportTile, plan_tiled_export};
 
 /// Embedded WGSL source for flat 2D geometry rendering (WebGPU + WebGL2 compatible).

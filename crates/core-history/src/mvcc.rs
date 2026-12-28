@@ -263,9 +263,176 @@ impl<T> MvccArena<T> {
         Ok(())
     }
 
+    /// Executes an atomic multi-entity mutation batch under a single undoable generation.
+    ///
+    /// If the closure performs zero mutations, the generation is automatically rolled back
+    /// so no empty no-op undo steps accumulate.
+    pub fn transaction<R>(&mut self, f: impl FnOnce(&mut MvccTx<'_, T>) -> R) -> R {
+        let prev_gen = self.cur_gen;
+        let new_gen = self.advance_generation();
+        let mut tx = MvccTx {
+            arena: self,
+            new_gen,
+            mutated: false,
+        };
+        let result = f(&mut tx);
+        let mutated = tx.mutated;
+        if !mutated {
+            self.cur_gen = prev_gen;
+            self.max_gen = prev_gen;
+        }
+        result
+    }
+
+    /// Begins a live interactive preview transaction (e.g., dragging/rotating/scaling a selection)
+    /// that can be updated at 60 FPS via [`Self::stage_update`] and committed as one single undo step
+    /// or rolled back cleanly via [`Self::cancel_staged_transaction`].
+    pub fn begin_staged_transaction(&mut self) -> GenId {
+        self.advance_generation()
+    }
+
+    /// Updates an active entity inside the currently open staged generation (`cur_gen`).
+    ///
+    /// - If the entity was already modified in `cur_gen`, its current version is replaced in place.
+    /// - Otherwise, its previous version (from `cur_gen - 1`) is closed at `cur_gen` and a new
+    ///   version is appended with `born_gen = cur_gen`.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::EntityNotActive`] if `id` is not alive at `cur_gen`.
+    pub fn stage_update(
+        &mut self,
+        id: EntityId,
+        layer_id: LayerId,
+        levels_mask: u64,
+        payload: T,
+    ) -> Result<(), HistoryError> {
+        let g = self.cur_gen;
+        if let Some(rec) = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == id && r.born_gen == g && r.del_gen == GenId::MAX)
+        {
+            rec.layer_id = layer_id;
+            rec.levels_mask = levels_mask;
+            rec.payload = payload;
+            return Ok(());
+        }
+
+        let Some(prev) = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == id && r.is_alive_at(g))
+        else {
+            return Err(HistoryError::EntityNotActive(id, g));
+        };
+        prev.del_gen = g;
+        self.records.push(VersionedRecord {
+            id,
+            layer_id,
+            levels_mask,
+            born_gen: g,
+            del_gen: GenId::MAX,
+            payload,
+        });
+        Ok(())
+    }
+
+    /// Aborts an open staged transaction, restoring `cur_gen - 1` and removing staged records.
+    pub fn cancel_staged_transaction(&mut self) {
+        if self.cur_gen == 0 {
+            return;
+        }
+        let target = self.cur_gen - 1;
+        self.records.retain(|r| r.born_gen <= target);
+        for rec in &mut self.records {
+            if rec.del_gen > target && rec.del_gen != GenId::MAX {
+                rec.del_gen = GenId::MAX;
+            }
+        }
+        self.cur_gen = target;
+        self.max_gen = target;
+    }
+
     /// Lists all named snapshot keys currently stored.
     pub fn snapshot_names(&self) -> impl Iterator<Item = &str> {
         self.snapshots.keys().map(String::as_str)
+    }
+}
+
+/// Scoped transaction handle bundling multiple [`MvccArena`] mutations into one atomic generation.
+pub struct MvccTx<'a, T> {
+    arena: &'a mut MvccArena<T>,
+    new_gen: GenId,
+    mutated: bool,
+}
+
+impl<T> MvccTx<'_, T> {
+    /// Returns the currently live record for `id` inside this transaction.
+    #[must_use]
+    pub fn get(&self, id: EntityId) -> Option<&VersionedRecord<T>> {
+        self.arena.get(id)
+    }
+
+    /// Inserts a new entity into this transaction's generation.
+    pub fn insert(&mut self, layer_id: LayerId, levels_mask: u64, payload: T) -> EntityId {
+        self.mutated = true;
+        let id = EntityId(self.arena.next_id);
+        self.arena.next_id = self.arena.next_id.saturating_add(1);
+        self.arena.records.push(VersionedRecord {
+            id,
+            layer_id,
+            levels_mask,
+            born_gen: self.new_gen,
+            del_gen: GenId::MAX,
+            payload,
+        });
+        id
+    }
+
+    /// Updates an entity inside this transaction's generation.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::EntityNotActive`] if `id` is not alive.
+    pub fn update(
+        &mut self,
+        id: EntityId,
+        layer_id: LayerId,
+        levels_mask: u64,
+        payload: T,
+    ) -> Result<(), HistoryError> {
+        self.arena
+            .stage_update(id, layer_id, levels_mask, payload)?;
+        self.mutated = true;
+        Ok(())
+    }
+
+    /// Soft-deletes an entity inside this transaction's generation.
+    ///
+    /// # Errors
+    /// Returns [`HistoryError::EntityNotActive`] if `id` is not alive.
+    pub fn delete(&mut self, id: EntityId) -> Result<(), HistoryError> {
+        let g = self.new_gen;
+        if let Some(pos) = self
+            .arena
+            .records
+            .iter()
+            .position(|r| r.id == id && r.born_gen == g && r.del_gen == GenId::MAX)
+        {
+            self.arena.records.remove(pos);
+            self.mutated = true;
+            return Ok(());
+        }
+        let Some(rec) = self
+            .arena
+            .records
+            .iter_mut()
+            .find(|r| r.id == id && r.is_alive_at(g))
+        else {
+            return Err(HistoryError::EntityNotActive(id, g));
+        };
+        rec.del_gen = g;
+        self.mutated = true;
+        Ok(())
     }
 }
 
@@ -354,6 +521,53 @@ mod tests {
             arena.get(id).map(|r| r.payload.as_str()),
             Some("wall-branch")
         );
+    }
+
+    #[test]
+    fn atomic_transaction_and_staged_drag_undo_as_single_step() {
+        let mut arena = MvccArena::new();
+        let (a, b) = arena.transaction(|tx| {
+            let a = tx.insert(LayerId(3), 1, 10i32);
+            let b = tx.insert(LayerId(3), 1, 20i32);
+            (a, b)
+        });
+        assert_eq!(arena.current_generation(), 1);
+
+        // No-op transaction does not advance generation
+        arena.transaction(|_| {});
+        assert_eq!(arena.current_generation(), 1);
+
+        // Live staged drag updates 60 FPS without creating 60 undo steps
+        arena.begin_staged_transaction();
+        for step in 1..=5 {
+            arena
+                .stage_update(a, LayerId(3), 1, 10 + step)
+                .expect("a active");
+            arena
+                .stage_update(b, LayerId(3), 1, 20 + step)
+                .expect("b active");
+        }
+        assert_eq!(arena.current_generation(), 2);
+        assert_eq!(arena.get(a).map(|r| r.payload), Some(15));
+        assert_eq!(arena.get(b).map(|r| r.payload), Some(25));
+
+        // Single undo restores both entities to pre-drag state
+        assert!(arena.undo());
+        assert_eq!(arena.get(a).map(|r| r.payload), Some(10));
+        assert_eq!(arena.get(b).map(|r| r.payload), Some(20));
+
+        // Single redo re-applies final dragged state
+        assert!(arena.redo());
+        assert_eq!(arena.get(a).map(|r| r.payload), Some(15));
+        assert_eq!(arena.get(b).map(|r| r.payload), Some(25));
+
+        // Cancelling a staged transaction rolls back cleanly
+        arena.begin_staged_transaction();
+        arena.stage_update(a, LayerId(3), 1, 999).expect("active");
+        arena.cancel_staged_transaction();
+        assert_eq!(arena.current_generation(), 2);
+        assert_eq!(arena.get(a).map(|r| r.payload), Some(15));
+        assert!(!arena.can_redo());
     }
 
     proptest! {

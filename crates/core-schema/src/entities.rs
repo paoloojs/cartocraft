@@ -1,7 +1,7 @@
 //! Typed entity payloads shared between the Map Editor and Virtual Tabletop.
 
 use crate::atlas::BlendMode;
-use crate::ids::AssetId;
+use crate::ids::{AssetId, EntityId};
 use core_geom::{DoorState, Polygon2D, SenseBlock, WallDirection, WallSegment};
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -272,6 +272,15 @@ pub struct TokenEntity {
     pub scope: SyncScope,
 }
 
+/// Hierarchical container grouping multiple scene entities for unified transform & Enter-Group editing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupEntity {
+    /// Human-readable group name.
+    pub name: String,
+    /// Ordered member entity IDs (may include nested groups).
+    pub members: Vec<EntityId>,
+}
+
 /// Polymorphic payload stored inside `MvccArena` and `SceneDocument`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EntityPayload {
@@ -295,4 +304,6 @@ pub enum EntityPayload {
     Region(RegionEntity),
     /// Interactive token.
     Token(TokenEntity),
+    /// Logical entity group.
+    Group(GroupEntity),
 }

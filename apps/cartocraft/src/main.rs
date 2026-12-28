@@ -8,6 +8,7 @@
 
 mod app;
 mod demo_scene;
+mod selection;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {

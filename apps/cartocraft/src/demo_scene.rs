@@ -1,23 +1,28 @@
-//! Clean-room procedural starter battlemap showcasing walls, interactive doors,
-//! dynamic lights, floors, and an observer token on startup (zero external assets required).
+//! Clean-room procedural starter battlemap showcasing multi-level floors (`Ground Floor` +
+//! `Upper Battlements`), grouped pillars, interactive doors, dynamic lights, and an observer
+//! token on startup (zero external assets required).
 
 use core_geom::{DoorState, Polygon2D, SenseBlock, WallDirection};
 use core_history::MvccArena;
 use core_schema::{
-    ColorRgba, EntityPayload, FloorPolyEntity, LayerId, LevelId, LightEntity, PortalEntity,
-    SceneDocument, SceneId, SyncScope, TokenEntity, WallEntity,
+    ColorRgba, EntityPayload, FloorPolyEntity, GroupEntity, LayerId, LevelId, LightEntity,
+    PortalEntity, SceneDocument, SceneId, SyncScope, TokenEntity, WallEntity,
 };
 use glam::Vec2;
 
-/// Builds a self-contained starter dungeon scene with rooms, pillars, doors, and warm torches.
+/// Builds a self-contained two-level starter dungeon scene with rooms, a grouped pillar,
+/// doors, torches, and an upper walkway ready for multi-level ghost overlay testing.
 pub fn build_starter_scene() -> (SceneDocument, MvccArena<EntityPayload>) {
-    let scene = SceneDocument::new_tactical(SceneId(1), "Starter Keep (Demo)", 1600, 1200);
+    let mut scene = SceneDocument::new_tactical(SceneId(1), "Starter Keep (Demo)", 1600, 1200);
+    let upper_level = scene.add_level("Upper Battlements").unwrap_or(LevelId(1));
+
     let mut arena = MvccArena::new();
     let floor_layer = LayerId(2);
     let obj_layer = LayerId(3);
     let lvl0 = LevelId(0).bit();
+    let lvl1 = upper_level.bit();
 
-    // Main hall floor polygon
+    // --- LEVEL 0: Ground Floor ---
     arena.insert(
         floor_layer,
         lvl0,
@@ -29,7 +34,6 @@ pub fn build_starter_scene() -> (SceneDocument, MvccArena<EntityPayload>) {
         false,
     );
 
-    // Outer perimeter walls + interior dividing wall with doorway gap + two stone pillars
     let wall_segments = [
         // Outer perimeter
         (Vec2::new(150.0, 150.0), Vec2::new(1450.0, 150.0)),
@@ -39,11 +43,6 @@ pub fn build_starter_scene() -> (SceneDocument, MvccArena<EntityPayload>) {
         // Central dividing wall with doorway at y = 520..680
         (Vec2::new(800.0, 150.0), Vec2::new(800.0, 520.0)),
         (Vec2::new(800.0, 680.0), Vec2::new(800.0, 1050.0)),
-        // Stone pillar 1 (left hall)
-        (Vec2::new(420.0, 340.0), Vec2::new(500.0, 340.0)),
-        (Vec2::new(500.0, 340.0), Vec2::new(500.0, 420.0)),
-        (Vec2::new(500.0, 420.0), Vec2::new(420.0, 420.0)),
-        (Vec2::new(420.0, 420.0), Vec2::new(420.0, 340.0)),
         // Stone pillar 2 (right chamber)
         (Vec2::new(1080.0, 680.0), Vec2::new(1180.0, 680.0)),
         (Vec2::new(1180.0, 680.0), Vec2::new(1180.0, 780.0)),
@@ -52,23 +51,31 @@ pub fn build_starter_scene() -> (SceneDocument, MvccArena<EntityPayload>) {
     ];
 
     for (a, b) in wall_segments {
-        arena.insert(
-            obj_layer,
-            lvl0,
-            EntityPayload::Wall(WallEntity {
-                a,
-                b,
-                sight: SenseBlock::Opaque,
-                light: SenseBlock::Opaque,
-                sound: SenseBlock::Opaque,
-                blocks_move: true,
-                direction: WallDirection::Both,
-            }),
-            false,
-        );
+        arena.insert(obj_layer, lvl0, make_wall(a, b), false);
     }
 
-    // Interactive central doorway (click to toggle Open/Closed!)
+    // Grouped stone pillar 1 (click to move/rotate/scale as one group, double-click to Enter Group!)
+    let west_pillar_walls = [
+        (Vec2::new(420.0, 340.0), Vec2::new(500.0, 340.0)),
+        (Vec2::new(500.0, 340.0), Vec2::new(500.0, 420.0)),
+        (Vec2::new(500.0, 420.0), Vec2::new(420.0, 420.0)),
+        (Vec2::new(420.0, 420.0), Vec2::new(420.0, 340.0)),
+    ];
+    let mut pillar_ids = Vec::with_capacity(4);
+    for (a, b) in west_pillar_walls {
+        pillar_ids.push(arena.insert(obj_layer, lvl0, make_wall(a, b), false));
+    }
+    arena.insert(
+        obj_layer,
+        lvl0,
+        EntityPayload::Group(GroupEntity {
+            name: "West Stone Pillar".to_string(),
+            members: pillar_ids,
+        }),
+        false,
+    );
+
+    // Interactive central doorway (double-click to toggle Open/Closed!)
     arena.insert(
         obj_layer,
         lvl0,
@@ -124,6 +131,64 @@ pub fn build_starter_scene() -> (SceneDocument, MvccArena<EntityPayload>) {
         false,
     );
 
+    // --- LEVEL 1: Upper Battlements (demonstrates multi-level isolation & ghost overlay) ---
+    arena.insert(
+        floor_layer,
+        lvl1,
+        EntityPayload::Floor(FloorPolyEntity {
+            polygon: Polygon2D::rect(Vec2::new(220.0, 220.0), Vec2::new(1380.0, 560.0)),
+            color: ColorRgba::new(0.26, 0.25, 0.30, 1.0),
+            fill_asset: None,
+        }),
+        false,
+    );
+    for (a, b) in [
+        (Vec2::new(220.0, 220.0), Vec2::new(1380.0, 220.0)),
+        (Vec2::new(1380.0, 220.0), Vec2::new(1380.0, 560.0)),
+        (Vec2::new(1380.0, 560.0), Vec2::new(220.0, 560.0)),
+        (Vec2::new(220.0, 560.0), Vec2::new(220.0, 220.0)),
+    ] {
+        arena.insert(obj_layer, lvl1, make_wall(a, b), false);
+    }
+    arena.insert(
+        obj_layer,
+        lvl1,
+        EntityPayload::Light(LightEntity {
+            position: Vec2::new(800.0, 390.0),
+            bright_radius: 280.0,
+            dim_radius: 520.0,
+            color: ColorRgba::new(1.0, 0.84, 0.52, 1.0),
+            intensity: 0.80,
+            casts_shadows: true,
+        }),
+        false,
+    );
+    arena.insert(
+        obj_layer,
+        lvl1,
+        EntityPayload::Token(TokenEntity {
+            name: "Watchman".to_string(),
+            position: Vec2::new(560.0, 390.0),
+            radius: 26.0,
+            vision_range: 640.0,
+            color: ColorRgba::new(0.45, 0.72, 0.96, 1.0),
+            scope: SyncScope::Synced,
+        }),
+        false,
+    );
+
     arena.create_snapshot("Initial Starter Keep");
     (scene, arena)
+}
+
+const fn make_wall(a: Vec2, b: Vec2) -> EntityPayload {
+    EntityPayload::Wall(WallEntity {
+        a,
+        b,
+        sight: SenseBlock::Opaque,
+        light: SenseBlock::Opaque,
+        sound: SenseBlock::Opaque,
+        blocks_move: true,
+        direction: WallDirection::Both,
+    })
 }
