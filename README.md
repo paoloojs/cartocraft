@@ -7,76 +7,87 @@
 
 ---
 
-## Core Principles
+## What's Included in `v0.1.0` (Tactical Battlemap Suite MVP)
 
-1. **Extreme Performance & Instant Startup:** Built in pure Rust with **`wgpu`** (Vulkan, DirectX 12, Metal, WebGPU, and WebGL2). Asset libraries containing tens of thousands of sprites and textures are indexed asynchronously in background threads via memory-mapped readers (`memmap2`), an incremental **SQLite FTS5** catalog, and on-demand GPU texture streaming — ensuring `< 200 ms` cold startup even with massive user libraries.
-2. **100% Free & Open Source (`MIT OR Apache-2.0`):** Every core library, shader, format specification (`.cmap`, `.catlas`, `.cpack`), editor tool, and VTT server/client is permanently free with zero paywalls, zero subscription gates, and zero feature lock-in.
-3. **Absolute Privacy & Zero Telemetry:** CartoCraft performs **zero outbound network connections by default**. No analytics, no tracking cookies, no crash telemetry, no external font CDNs, and no mandatory cloud accounts.
-4. **Self-Hosted First:** The VTT server compiles to a single lightweight binary (plus an official Docker image) designed to run seamlessly behind local reverse proxies or tunnels (such as `cloudflared`, Caddy, or Nginx) with zero paid relay services required.
-5. **Clean-Room Original Engineering:** CartoCraft is a 100% original clean-room codebase. No source code, shaders, proprietary assets, or trademarks from any third-party product are copied or bundled. Interoperability bridges read user-owned files strictly through independent parsers of open/interchange formats.
+- **Native Desktop Map Editor (`eframe` + `egui_dock` + `wgpu`):** Interactive 2D/2.5D viewport with WebGPU/WebGL2-compatible WGSL shaders for **8-slot height-modulated terrain splatting** and **animated UV water with shoreline foam**.
+- **Full Tactical Editing Toolset:**
+  - `SelectTool` (`TransformBox` translate/scale/rotate, direct vertex editing, marquee select, hierarchical Grouping / *Enter Group*, Flip H/V, JSON Copy/Paste/Duplicate).
+  - Architectural tools: `FloorShapeTool` (exact integer polygon boolean Union/Subtract + auto perimeter walls), `WallTool` (auto-merge & segment splitting), `PortalTool` (angular wall-snapping doors/windows + freestanding), and `RoofTool` (Gable, Hip, Dormer with directional sunlight & cast shadows).
+  - Creative tools: `ObjectTool`, `ScatterTool` (Poisson-disc placement), `PathTool` (Chaikin + polar ribbon stroking), `TerrainBrush` (8-slot biomes), `CaveBrush` & `WaterBrush` (Marching Squares + auto-walls), `TextTool` (straight & curved labels), `PlaceLight`, `MeasureRuler`, and non-exportable `TraceImage` blueprint reference.
+- **Multi-Level & Composable Layers:** Vertical `Level[]` switcher with Ghost Adjacent Level overlay, Z-ordered layer manager (visibility, lock, opacity, 21 blend modes), live entity Inspector, real-time Line-of-Sight (`ClockwiseSweep`) and dynamic shadows, and O(1) MVCC generational undo/redo + named snapshots.
+- **Zero-Wait Asset Browser & Open Formats:** Background SQLite WAL + FTS5 indexer, CC0 procedural starter kit, LRU-budgeted async texture streaming, crash-safe atomic `.cmap` saves, and Universal VTT (`.dd2vtt`) import/export.
+- **Export-Safe Streaming `TiledExportRenderer`:** Local `4K`/`8K`/`16K+` streaming PNG (`< 512 MB` peak RAM via `2048×2048` tiles + halo padding), lossless WebP, **Multiplane** (separate transparent PNG per visible layer), **16-bit Heightmap** PNG, and full `.dd2vtt` with embedded rendered PNG — structurally excluding editor gizmos and `TraceImage`.
+- **Zero Telemetry & Offline-First:** Zero outbound network calls, zero third-party CDNs, zero accounts, dual-licensed `MIT OR Apache-2.0`.
+
+### Planned Roadmap (Post-`v0.1.0`)
+- **Phase 2B:** Overland multi-land SDF coastlines, meandering Catmull-Rom rivers, `TerritoryTool`, 26+ GPU sheet effects, hierarchical *Create Detail Map*, and off-thread procedural generators (`core-procgen`).
+- **Phase 3:** Self-hosted VTT server (`apps/cartocraft-server`) and Rust/WASM + Svelte 5 browser client (`apps/cartocraft-web`) opening `.cmap` / `.catlas` natively with 3-channel realtime sync and Fog of War.
+- **Phase 4:** Expanded clean-room interchange importers, declarative RPG system engine, sandboxed WASM/Luau/iframe extensions, and opt-in self-hosted WebRTC A/V.
 
 ---
 
-## Architecture Overview
-
-CartoCraft is organized as a single Cargo monorepo uniting two distinct, natively interoperable applications over a shared pure-Rust core:
-
-- **`cartocraft` (Map Editor — Desktop Native + Web/WASM):** Combines the vector precision, multi-layer compositing, and non-destructive GPU sheet effects of professional CAD cartography with an intuitive, modern workflow for both **tactical battlemaps** (walls, portals, multi-level floors, lighting, caves, water) and **overland/regional maps** (multi-land SDF coastlines, meandering Catmull-Rom rivers, biomes, territories, curved typography, hierarchical *Detail Map* links).
-- **`cartocraft-server` & `cartocraft-web` (Virtual Tabletop — Self-Hosted Server + Browser Client):** Directly opens native `.cmap` / `.catlas` files with zero raster flattening loss. Players join from any browser (including tablets) with zero installation: the `wgpu` Rust/WASM canvas handles rendering, dynamic lighting, Line of Sight, and Fog of War at 60+ FPS, while an accessible lightweight DOM UI handles character sheets, rich-text chat/journals, combat tracking, card decks, and sandboxed extensions.
+## Workspace Layout
 
 ```text
 cartocraft/
 ├── crates/
 │   ├── core-math/       # Fixed-point i64 coords, 5 grid geometries, 4 distance metrics
-│   ├── core-geom/       # Exact 2D polygon booleans, Delaunay, R-Tree, Eggers EDT SDF, LoS sweep, splines
-│   ├── core-schema/     # Unified Atlas/Scene/Level/Layer/Entity data model & ACL definitions
+│   ├── core-geom/       # Exact 2D polygon booleans, R-Tree, EDT SDF, Marching Squares, LoS, roofs, splines
+│   ├── core-schema/     # Unified Atlas/Scene/Level/Layer/Entity/Surface data model
 │   ├── core-history/    # O(1) MVCC generational undo arena + dirty-rect raster history + named snapshots
-│   ├── core-assets/     # Asynchronous memmap2 + SQLite FTS5 asset indexer + LRU thumbnail cache
-│   ├── core-format/     # Open .cmap/.catlas/.cpack codecs + Universal VTT (.dd2vtt) interchange bridge
-│   └── core-render/     # Unified wgpu + WGSL 2D/2.5D renderer, deferred lighting & tiled 16K+ exporter
+│   ├── core-assets/     # Asynchronous SQLite WAL + FTS5 asset indexer + LRU async texture worker
+│   ├── core-format/     # Open .cmap LZ4 codec with atomic saves + Universal VTT (.dd2vtt) bridge
+│   └── core-render/     # Scene evaluator, WGSL uniforms & export-safe streaming TiledExportRenderer
 ├── apps/
-│   └── cartocraft/      # Native desktop & Web/WASM Map Editor (eframe + egui_dock + wgpu)
+│   └── cartocraft/      # Native desktop & WASM-checked Map Editor (eframe + egui_dock + wgpu)
 ├── shaders/             # Shared WGSL shaders (WebGPU + WebGL2 downlevel compatible)
-├── AGENTS.md            # Strict engineering & compliance constitution for AI coding agents
-├── CONTRIBUTING.md      # Contributor guidelines, IP/clean-room policy & code standards
-└── ROADMAP.md           # Phased implementation roadmap & milestone exit criteria
+├── docs/                # Architectural specs (MVCC history, formats, render pipeline)
+├── CHANGELOG.md         # Release notes (Keep a Changelog)
+└── ROADMAP.md           # Phased implementation roadmap & exit criteria
 ```
 
 ---
 
-## Quick Start (Development)
+## Quick Start
 
 ### Prerequisites
-- **Rust** (stable, edition 2024): `rustup target add wasm32-unknown-unknown`
-- **C/C++ Linker:** MSVC Build Tools (Windows), `build-essential` (Linux), or Xcode CLT (macOS)
+- **Rust** (stable, edition 2024) + WASM target: `rustup target add wasm32-unknown-unknown`
+- **C/C++ Linker:** MSVC Build Tools (Windows), `build-essential` + X11/Wayland/GTK3 dev headers (Linux), or Xcode CLT (macOS)
 - **GPU Drivers:** DirectX 12 / Vulkan (Windows), Vulkan (Linux), or Metal (macOS)
 
-### Build, Test & Run
+### Build, Verify & Run
 ```bash
-# Run all workspace unit & property tests
-cargo test --workspace
-
-# Run strict linting (warnings treated as errors)
+# Format check & strict linting (warnings treated as errors)
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Verify WebAssembly cross-compilation of core crates & map editor
+# Run all workspace unit, integration, and property tests
+cargo test --workspace
+
+# Verify WebAssembly cross-compilation across all workspace crates
 cargo check --target wasm32-unknown-unknown --workspace
 
-# Launch CartoCraft (Vertical Slice)
-cargo run -p cartocraft --release
+# Build & launch CartoCraft in release mode
+cargo build --release -p cartocraft
+cargo run --release -p cartocraft
+
+# Run automated native GPU startup smoke test (renders 3 frames & exits cleanly)
+cargo run --release -p cartocraft -- --smoke-test
+cargo run --release -p cartocraft -- --smoke-test --max-startup-ms 250
 ```
 
 ---
 
 ## Governance & Documentation
 
-- **[AGENTS.md](./AGENTS.md)** — Mandatory technical, legal, privacy, and verification constitution for all AI agents working on this repository.
-- **[CONTRIBUTING.md](./CONTRIBUTING.md)** — How to contribute, clean-room IP requirements, PR checklist, and coding conventions.
-- **[ROADMAP.md](./ROADMAP.md)** — Detailed phased roadmap from Phase 0/1 Vertical Slice through full Map Editor & VTT ecosystem parity.
+- **[CHANGELOG.md](./CHANGELOG.md)** — Release history and verified changes per version.
+- **[AGENTS.md](./AGENTS.md)** & **[apps/cartocraft/AGENTS.md](./apps/cartocraft/AGENTS.md)** — Engineering, clean-room IP, privacy, and verification constitution.
+- **[CONTRIBUTING.md](./CONTRIBUTING.md)** — Contributor guidelines, clean-room policy, and PR checklist.
+- **[ROADMAP.md](./ROADMAP.md)** — Phased milestones from Phase 0 through Phase 4.
 - **Architectural Reference Specs (`docs/`):**
-  - **[docs/mvcc-history.md](./docs/mvcc-history.md)** — `MvccArena` generational transactions, staged drags, named snapshots, and `DirtyRectHistory` / `RasterSurfaceHistory` LZ4 brush undo (including `CaveBrush` Marching Squares wall re-sync).
-  - **[docs/formats-cmap-uvtt.md](./docs/formats-cmap-uvtt.md)** — `.cmap` container layout, versioning, atomic save protocol, and `.dd2vtt` (Universal VTT) interchange mapping & limitations.
-  - **[docs/render-pipeline.md](./docs/render-pipeline.md)** — `core-render` scene evaluation, WebGL2-safe WGSL shaders, `ViewportGpuCallback` revision-tracked uploads, `AsyncTextureWorker` + `LruTextureBudget` streaming, and export-safe isolation.
+  - **[docs/mvcc-history.md](./docs/mvcc-history.md)** — `MvccArena`, staged drags, named snapshots, and `DirtyRectHistory` / `RasterSurfaceHistory`.
+  - **[docs/formats-cmap-uvtt.md](./docs/formats-cmap-uvtt.md)** — `.cmap` container layout, atomic save protocol, and `.dd2vtt` interchange.
+  - **[docs/render-pipeline.md](./docs/render-pipeline.md)** — `core-render` scene evaluation, WebGL2-safe WGSL shaders, async LRU textures, and streaming `TiledExportRenderer`.
 
 ---
 
