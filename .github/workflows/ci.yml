@@ -27,11 +27,42 @@ jobs:
       - name: Install Linux GUI dependencies
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev
+      - name: Anti-God-File check (<= 500 lines)
+        shell: bash
+        run: |
+          PYTHON_BIN=$(command -v python3 || command -v python)
+          "$PYTHON_BIN" - <<'PY'
+          import pathlib, sys
+
+          MAX_LINES = 500
+          # TEMPORARY ALLOWLIST: Remove files as they are refactored. NEVER add new files here.
+          GRANDFATHERED = {
+              "crates/core-assets/src/native_index.rs",
+              "crates/core-assets/src/procedural.rs",
+              "crates/core-history/src/mvcc.rs",
+          }
+
+          violations = []
+          for root in ("crates", "apps"):
+              for path in sorted(pathlib.Path(root).rglob("*.rs")):
+                  rel = path.as_posix()
+                  lines = sum(1 for _ in path.open("rb"))
+                  if lines > MAX_LINES and rel not in GRANDFATHERED:
+                      violations.append((lines, rel))
+
+          if violations:
+              print("ERROR: Rust source files exceeding 500 lines (Anti-God-File Law):")
+              for lines, rel in violations:
+                  print(f"  {lines:5d} lines: {rel}")
+              sys.exit(1)
+
+          print(f"Anti-God-File check passed (max {MAX_LINES} lines; {len(GRANDFATHERED)} grandfathered).")
+          PY
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit & property tests
+      - name: Unit, integration & property tests
         run: cargo test --workspace
       - name: WASM target check
         run: cargo check --target wasm32-unknown-unknown --workspace
