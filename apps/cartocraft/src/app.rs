@@ -1532,10 +1532,8 @@ impl StudioTabViewer<'_> {
             let ghost_fill = Color32::from_rgba_unmultiplied(90, 145, 210, 24);
             let ghost_stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 175, 240, 80));
             for fl in &g.floors {
-                for tri in triangulate_polygon(&fl.polygon) {
-                    let pts = vec![to_screen(tri[0]), to_screen(tri[1]), to_screen(tri[2])];
-                    painter.add(egui::Shape::convex_polygon(pts, ghost_fill, Stroke::NONE));
-                }
+                let tris = triangulate_polygon(&fl.polygon);
+                paint_triangles_mesh(&painter, &tris, &to_screen, ghost_fill);
             }
             for &(a, b) in &g.walls {
                 painter.line_segment([to_screen(a), to_screen(b)], ghost_stroke);
@@ -1549,7 +1547,7 @@ impl StudioTabViewer<'_> {
             }
         }
 
-        // Floors (concave & hole-aware triangulated fill + subtle perimeter edge)
+        // Floors (concave & hole-aware triangulated mesh fill + subtle perimeter edge)
         for (_, opacity, fl) in &eval.floors {
             let c = fl.color;
             let fill = Color32::from_rgba_unmultiplied(
@@ -1558,10 +1556,8 @@ impl StudioTabViewer<'_> {
                 (c.b * 255.0) as u8,
                 (c.a * *opacity * 255.0) as u8,
             );
-            for tri in triangulate_polygon(&fl.polygon) {
-                let pts = vec![to_screen(tri[0]), to_screen(tri[1]), to_screen(tri[2])];
-                painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
-            }
+            let tris = triangulate_polygon(&fl.polygon);
+            paint_triangles_mesh(&painter, &tris, &to_screen, fill);
             let edge_stroke = Stroke::new(
                 1.0,
                 Color32::from_rgba_unmultiplied(180, 185, 200, (*opacity * 65.0) as u8),
@@ -1596,47 +1592,45 @@ impl StudioTabViewer<'_> {
             }
         }
 
-        // Dynamic Lights
+        // Dynamic Lights (single mesh fan per light -> zero AA miter spikes, smooth radial falloff)
         if self.app.show_lighting {
             for light in &eval.lights {
                 if light.polygon.len() >= 3 {
                     let c = light.light.color;
-                    let fill = Color32::from_rgba_unmultiplied(
-                        (c.r * 255.0) as u8,
-                        (c.g * 255.0) as u8,
-                        (c.b * 255.0) as u8,
-                        (light.light.intensity.clamp(0.1, 1.0) * light.layer_opacity * 70.0) as u8,
+                    let r = (c.r * 255.0) as u8;
+                    let g = (c.g * 255.0) as u8;
+                    let b = (c.b * 255.0) as u8;
+                    let peak_a =
+                        (light.light.intensity.clamp(0.1, 1.0) * light.layer_opacity * 95.0) as u8;
+                    let center_fill = Color32::from_rgba_unmultiplied(r, g, b, peak_a);
+                    let edge_fill = Color32::from_rgba_unmultiplied(r, g, b, peak_a / 4);
+                    paint_star_fan_mesh(
+                        &painter,
+                        light.light.position,
+                        &light.polygon,
+                        &to_screen,
+                        center_fill,
+                        edge_fill,
                     );
                     let origin_s = to_screen(light.light.position);
-                    for i in 0..light.polygon.len() {
-                        let a = to_screen(light.polygon[i]);
-                        let b = to_screen(light.polygon[(i + 1) % light.polygon.len()]);
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![origin_s, a, b],
-                            fill,
-                            Stroke::NONE,
-                        ));
-                    }
                     painter.circle_filled(origin_s, 6.0, Color32::from_rgb(255, 220, 120));
                 }
             }
         }
 
-        // Observer Line-of-Sight polygons
+        // Observer Line-of-Sight polygons (single mesh fan -> zero AA miter spikes)
         if self.app.show_vision {
             for vis in &eval.visions {
                 if vis.polygon.len() >= 3 {
-                    let origin_s = to_screen(vis.token.position);
                     let fill = Color32::from_rgba_unmultiplied(90, 230, 175, 42);
-                    for i in 0..vis.polygon.len() {
-                        let a = to_screen(vis.polygon[i]);
-                        let b = to_screen(vis.polygon[(i + 1) % vis.polygon.len()]);
-                        painter.add(egui::Shape::convex_polygon(
-                            vec![origin_s, a, b],
-                            fill,
-                            Stroke::NONE,
-                        ));
-                    }
+                    paint_star_fan_mesh(
+                        &painter,
+                        vis.token.position,
+                        &vis.polygon,
+                        &to_screen,
+                        fill,
+                        fill,
+                    );
                     let outline: Vec<Pos2> = vis.polygon.iter().map(|&p| to_screen(p)).collect();
                     painter.add(egui::Shape::closed_line(
                         outline,
@@ -2225,10 +2219,8 @@ impl StudioTabViewer<'_> {
                         FloorShapeKind::Polygon => None,
                     };
                     if let Some(poly) = preview_poly {
-                        for tri in triangulate_polygon(&poly) {
-                            let pts = vec![to_screen(tri[0]), to_screen(tri[1]), to_screen(tri[2])];
-                            painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
-                        }
+                        let tris = triangulate_polygon(&poly);
+                        paint_triangles_mesh(painter, &tris, to_screen, fill);
                         let ring: Vec<Pos2> = poly.exterior.iter().map(|&p| to_screen(p)).collect();
                         painter.add(egui::Shape::closed_line(ring, Stroke::new(2.0, stroke_col)));
                     }
@@ -2933,6 +2925,57 @@ impl StudioTabViewer<'_> {
             }
         }
     }
+}
+
+/// Paints a list of 2D world triangles as a single seamless `egui::Mesh` (zero AA miter spikes).
+fn paint_triangles_mesh(
+    painter: &egui::Painter,
+    tris: &[[Vec2; 3]],
+    to_screen: &impl Fn(Vec2) -> Pos2,
+    fill: Color32,
+) {
+    if tris.is_empty() {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(tris.len() * 3);
+    mesh.indices.reserve(tris.len() * 3);
+    for tri in tris {
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(to_screen(tri[0]), fill);
+        mesh.colored_vertex(to_screen(tri[1]), fill);
+        mesh.colored_vertex(to_screen(tri[2]), fill);
+        mesh.add_triangle(base, base + 1, base + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a star-shaped visibility or illumination polygon as a single `egui::Mesh` triangle fan
+/// with optional radial color falloff and zero AA miter spike artifacts.
+fn paint_star_fan_mesh(
+    painter: &egui::Painter,
+    origin: Vec2,
+    ring: &[Vec2],
+    to_screen: &impl Fn(Vec2) -> Pos2,
+    center_color: Color32,
+    edge_color: Color32,
+) {
+    if ring.len() < 3 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(ring.len() + 1);
+    mesh.indices.reserve(ring.len() * 3);
+    mesh.colored_vertex(to_screen(origin), center_color);
+    for &p in ring {
+        mesh.colored_vertex(to_screen(p), edge_color);
+    }
+    let n = ring.len() as u32;
+    for i in 0..n {
+        let next = if i + 1 < n { i + 1 } else { 0 };
+        mesh.add_triangle(0, 1 + i, 1 + next);
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Paints an evaluated architectural roof (cast directional shadow, sunlit facets, creases, ridges).
