@@ -1,6 +1,9 @@
 //! Main `eframe` + `egui_dock` application state and interactive 2D viewport.
 
 mod actions;
+mod export_dialog;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod io_native;
 mod panels;
@@ -31,6 +34,7 @@ use core_history::MvccArena;
 use core_render::Camera2D;
 use core_schema::{AssetId, EntityPayload, LayerId, LayerKind, LevelId, SceneDocument};
 use egui_dock::{DockArea, DockState, Style};
+use export_dialog::ExportDialogState;
 use glam::Vec2;
 use panels::StudioTabViewer;
 use std::collections::HashMap;
@@ -121,6 +125,9 @@ pub struct CartoCraftApp {
     pub(crate) asset_results: Vec<AssetEntry>,
     pub(crate) memory_catalog: MemoryAssetCatalog,
     pub(crate) background_tex: Option<egui::TextureHandle>,
+    pub(crate) export_dialog: ExportDialogState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) export_gpu: Option<(eframe::wgpu::Device, eframe::wgpu::Queue)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) native_index: Option<NativeAssetIndex>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -132,6 +139,11 @@ impl CartoCraftApp {
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let gpu_pipeline_ready = init_viewport_gpu_resources(cc);
+        #[cfg(not(target_arch = "wasm32"))]
+        let export_gpu = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|rs| (rs.device.clone(), rs.queue.clone()));
         let (scene, arena) = build_starter_scene();
 
         // 3-column dock layout: Left (Layers & Levels) | Center (Viewport) | Right (Inspector, Assets, History)
@@ -217,6 +229,9 @@ impl CartoCraftApp {
             asset_results: initial_results,
             memory_catalog,
             background_tex: None,
+            export_dialog: ExportDialogState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            export_gpu,
             #[cfg(not(target_arch = "wasm32"))]
             native_index,
             #[cfg(not(target_arch = "wasm32"))]
@@ -359,6 +374,7 @@ impl eframe::App for CartoCraftApp {
 
         // Top Menu & Multi-Level Toolbar
         self.draw_top_bar(ui, &ctx);
+        self.draw_export_modal(&ctx);
 
         // Bottom Telemetry & Status Bar
         egui::Panel::bottom("status_bar").show(ui, |ui| {

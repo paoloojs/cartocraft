@@ -188,12 +188,30 @@ pub fn import_uvtt_json(
     Ok(scene)
 }
 
-/// Exports a [`SceneDocument`] back to Universal VTT v0.3 JSON format.
+/// Exports a [`SceneDocument`] back to Universal VTT v0.3 JSON format, embedding
+/// `scene.background_image_png` when present.
 ///
 /// # Errors
 /// Returns [`FormatError::Json`] if serialization fails.
 pub fn export_uvtt_json(scene: &SceneDocument) -> Result<String, FormatError> {
-    let ppg = scene.grid.safe_cell_size();
+    export_uvtt_json_with_image(scene, scene.background_image_png.as_deref(), None)
+}
+
+/// Exports a [`SceneDocument`] to Universal VTT v0.3 JSON format with an explicit
+/// rendered map image (PNG/WebP bytes encoded as base64) and optional scaled
+/// `pixels_per_grid_override` matching the rendered image resolution.
+///
+/// # Errors
+/// Returns [`FormatError::Json`] if serialization fails.
+pub fn export_uvtt_json_with_image(
+    scene: &SceneDocument,
+    rendered_image_bytes: Option<&[u8]>,
+    pixels_per_grid_override: Option<f32>,
+) -> Result<String, FormatError> {
+    let base_ppg = scene.grid.safe_cell_size();
+    let export_ppg = pixels_per_grid_override
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .unwrap_or(base_ppg);
     let mut line_of_sight = Vec::new();
     let mut portals = Vec::new();
     let mut lights = Vec::new();
@@ -203,12 +221,12 @@ pub fn export_uvtt_json(scene: &SceneDocument) -> Result<String, FormatError> {
             EntityPayload::Wall(w) => {
                 line_of_sight.push(vec![
                     UvttPoint {
-                        x: w.a.x / ppg,
-                        y: w.a.y / ppg,
+                        x: w.a.x / base_ppg,
+                        y: w.a.y / base_ppg,
                     },
                     UvttPoint {
-                        x: w.b.x / ppg,
-                        y: w.b.y / ppg,
+                        x: w.b.x / base_ppg,
+                        y: w.b.y / base_ppg,
                     },
                 ]);
             }
@@ -216,17 +234,17 @@ pub fn export_uvtt_json(scene: &SceneDocument) -> Result<String, FormatError> {
                 let mid = (p.a + p.b) * 0.5;
                 portals.push(UvttPortal {
                     position: UvttPoint {
-                        x: mid.x / ppg,
-                        y: mid.y / ppg,
+                        x: mid.x / base_ppg,
+                        y: mid.y / base_ppg,
                     },
                     bounds: vec![
                         UvttPoint {
-                            x: p.a.x / ppg,
-                            y: p.a.y / ppg,
+                            x: p.a.x / base_ppg,
+                            y: p.a.y / base_ppg,
                         },
                         UvttPoint {
-                            x: p.b.x / ppg,
-                            y: p.b.y / ppg,
+                            x: p.b.x / base_ppg,
+                            y: p.b.y / base_ppg,
                         },
                     ],
                     rotation: (p.b - p.a).y.atan2((p.b - p.a).x),
@@ -237,10 +255,10 @@ pub fn export_uvtt_json(scene: &SceneDocument) -> Result<String, FormatError> {
             EntityPayload::Light(l) => {
                 lights.push(UvttLight {
                     position: UvttPoint {
-                        x: l.position.x / ppg,
-                        y: l.position.y / ppg,
+                        x: l.position.x / base_ppg,
+                        y: l.position.y / base_ppg,
                     },
-                    range: l.dim_radius / ppg,
+                    range: l.dim_radius / base_ppg,
                     intensity: l.intensity,
                     color: format_argb_hex(l.color),
                     shadows: l.casts_shadows,
@@ -254,20 +272,17 @@ pub fn export_uvtt_json(scene: &SceneDocument) -> Result<String, FormatError> {
         .levels
         .first()
         .map(|lv| format_argb_hex(lv.ambient_light));
-    let image = scene
-        .background_image_png
-        .as_deref()
-        .map_or_else(String::new, |bytes| BASE64.encode(bytes));
+    let image = rendered_image_bytes.map_or_else(String::new, |bytes| BASE64.encode(bytes));
 
     let doc = UvttDocument {
         format: 0.3,
         resolution: UvttResolution {
             map_origin: UvttPoint { x: 0.0, y: 0.0 },
             map_size: UvttPoint {
-                x: scene.dimensions.0 as f32 / ppg,
-                y: scene.dimensions.1 as f32 / ppg,
+                x: scene.dimensions.0 as f32 / base_ppg,
+                y: scene.dimensions.1 as f32 / base_ppg,
             },
-            pixels_per_grid: ppg,
+            pixels_per_grid: export_ppg,
         },
         line_of_sight,
         objects_line_of_sight: Vec::new(),
@@ -281,6 +296,22 @@ pub fn export_uvtt_json(scene: &SceneDocument) -> Result<String, FormatError> {
     };
 
     Ok(serde_json::to_string_pretty(&doc)?)
+}
+
+/// Atomically writes a Universal VTT (`.dd2vtt`) JSON file with an optional rendered map image
+/// (`temp file -> sync_all -> rename`).
+///
+/// # Errors
+/// Returns [`FormatError`] if serialization or atomic file replacement fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_uvtt_atomic(
+    path: &std::path::Path,
+    scene: &SceneDocument,
+    rendered_image_bytes: Option<&[u8]>,
+    pixels_per_grid_override: Option<f32>,
+) -> Result<(), FormatError> {
+    let json = export_uvtt_json_with_image(scene, rendered_image_bytes, pixels_per_grid_override)?;
+    crate::cmap::write_file_atomic(path, json.as_bytes())
 }
 
 fn parse_argb_or_rgb_hex(raw: &str) -> ColorRgba {

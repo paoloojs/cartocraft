@@ -60,4 +60,4 @@ Clean-room JSON v0.3 importer (`import_uvtt_json`) and exporter (`export_uvtt_js
 - **Entity Coverage:** Only `Wall`, `Portal`, and `Light` entities serialize into `.dd2vtt`. Floors, roofs, stamps, paths, labels, tokens, terrain splats, water/cave fields, sheet effects, and `TraceImageDoc` are omitted (use `.cmap` for lossless persistence).
 - **Portal Metadata:** `PortalKind::Window`, `DoorState::Locked`, and `DoorState::SecretClosed` collapse to `closed: true` in `.dd2vtt` and re-import as `PortalKind::Door` + `DoorState::Closed`.
 - **Light Bright Radius:** `.dd2vtt` stores a single `range` (mapped to `dim_radius`); `bright_radius` is reconstructed as `dim_radius * 0.55` on import.
-- **Background Rendering:** `export_uvtt_json` encodes `scene.background_image_png` as-is; baking live vector/GPU layers into `image` is deferred to the Sprint 2A.4 `TiledExportRenderer`.
+- **Background Rendering:** `export_uvtt_json` encodes `scene.background_image_png` as-is; `export_uvtt_json_with_image` and `save_uvtt_atomic` embed the rendered PNG produced by `TiledExportRenderer` (with optional scaled `pixels_per_grid_override` matching the exported image resolution).

@@ -7,5 +7,7 @@ pub mod uvtt;
 
 pub use cmap::{CMAP_MAGIC, FormatError, decode_cmap, encode_cmap};
 #[cfg(not(target_arch = "wasm32"))]
-pub use cmap::{load_cmap_file, save_cmap_atomic};
-pub use uvtt::{export_uvtt_json, import_uvtt_json};
+pub use cmap::{load_cmap_file, save_cmap_atomic, write_file_atomic};
+#[cfg(not(target_arch = "wasm32"))]
+pub use uvtt::save_uvtt_atomic;
+pub use uvtt::{export_uvtt_json, export_uvtt_json_with_image, import_uvtt_json};

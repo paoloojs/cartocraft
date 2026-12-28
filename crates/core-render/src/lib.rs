@@ -14,7 +14,12 @@ pub use scene_eval::{
     RenderVertex2D, evaluate_ghost_level, evaluate_scene, evaluate_scene_filtered,
     shade_roof_color,
 };
-pub use tiled_export::{ExportTile, plan_tiled_export};
+pub use tiled_export::{
+    DEFAULT_WEBP_MAX_RAM_BYTES, ExportError, ExportFormat, ExportProgress, ExportTile,
+    MultiplaneLayerOutput, ResolutionPreset, SoftwareSurfaceBackend, SurfaceTileBackend,
+    TileRenderTarget, TiledExportConfig, TiledExportRenderer, WEBP_MAX_DIMENSION,
+    plan_tiled_export,
+};
 
 /// Embedded WGSL source for flat 2D geometry rendering (WebGPU + WebGL2 compatible).
 pub const FLAT_COLOR_2D_WGSL: &str = include_str!("../../../shaders/flat_color_2d.wgsl");

@@ -10,6 +10,8 @@ mod app;
 mod arch_tools;
 mod creative_tools;
 mod demo_scene;
+#[cfg(not(target_arch = "wasm32"))]
+mod export_gpu;
 mod selection;
 mod wgpu_viewport;
 

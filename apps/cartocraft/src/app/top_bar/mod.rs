@@ -6,7 +6,6 @@ mod tool_options_creative;
 use super::{ActiveTool, CartoCraftApp};
 use crate::demo_scene::build_starter_scene;
 use crate::selection::SelectionState;
-use core_render::plan_tiled_export;
 use core_schema::{EntityPayload, LayerId, LevelId};
 use egui::Color32;
 
@@ -35,6 +34,10 @@ impl CartoCraftApp {
                         }
                         if ui.button("Save .cmap (Atomic)...").clicked() {
                             self.save_cmap_dialog();
+                            ui.close();
+                        }
+                        if ui.button("Export...").clicked() {
+                            self.export_dialog.open = true;
                             ui.close();
                         }
                         if ui.button("Export Universal VTT (.dd2vtt)...").clicked() {
@@ -168,12 +171,8 @@ impl CartoCraftApp {
                 }
 
                 ui.separator();
-                if ui.button("Plan 16K Export").clicked() {
-                    let tiles = plan_tiled_export(16_384, 16_384, 2048, 64);
-                    self.status_message = format!(
-                        "16K Tiled Export Planner: {} tiles (2048px + 64px halo)",
-                        tiles.len()
-                    );
+                if ui.button("Export...").clicked() {
+                    self.export_dialog.open = true;
                 }
             });
 

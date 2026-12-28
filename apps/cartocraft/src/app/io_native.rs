@@ -3,8 +3,9 @@
 use super::CartoCraftApp;
 use crate::selection::SelectionState;
 use core_assets::is_gdpc_file;
-use core_format::{export_uvtt_json, import_uvtt_json, load_cmap_file, save_cmap_atomic};
+use core_format::{import_uvtt_json, load_cmap_file, save_cmap_atomic, save_uvtt_atomic};
 use core_history::MvccArena;
+use core_render::{SoftwareSurfaceBackend, TiledExportConfig, TiledExportRenderer};
 use core_schema::{
     EntityPayload, LayerId, LayerKind, LevelId, SceneDocument, TokenEntity, TraceImageDoc,
 };
@@ -187,17 +188,26 @@ impl CartoCraftApp {
             return;
         };
         let doc = self.export_current_scene_doc();
-        match export_uvtt_json(&doc) {
-            Ok(json) => match std::fs::write(&path, json) {
+        let renderer = TiledExportRenderer::from_scene(&doc);
+        let cfg = TiledExportConfig {
+            level: self.active_level,
+            ..TiledExportConfig::default()
+        };
+        let mut backend = SoftwareSurfaceBackend;
+        match renderer.render_png_bytes(&cfg, &mut backend, |_| {}) {
+            Ok(png_bytes) => match save_uvtt_atomic(&path, &doc, Some(&png_bytes), None) {
                 Ok(()) => {
-                    self.status_message = format!("Exported Universal VTT to {}", path.display());
+                    self.status_message = format!(
+                        "Exported Universal VTT (embedded PNG) atomically to {}",
+                        path.display()
+                    );
                 }
-                Err(e) => {
-                    self.status_message = format!("Write failed: {e}");
+                Err(err) => {
+                    self.status_message = format!("Export failed: {err}");
                 }
             },
             Err(err) => {
-                self.status_message = format!("Export failed: {err}");
+                self.status_message = format!("Render failed: {err}");
             }
         }
     }

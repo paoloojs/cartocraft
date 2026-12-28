@@ -48,9 +48,18 @@ Startup never walks asset directories or decodes images on the main UI thread (`
 
 ---
 
-## 3. Export-Safe Rendering & Structural Isolation (`crates/core-render/src/tiled_export.rs`)
+## 3. Export-Safe Streaming Tiled Renderer (`crates/core-render/src/tiled_export/`)
 
-- **Tiled Export Planner (`plan_tiled_export`):** Partitions arbitrary `(total_width, total_height)` exports (e.g. `16_384 × 16_384`) into bounded `ExportTile` slices (`tile_size.max(256)` + `halo_px` border padding, e.g., `2048px + 64px` halo) with exact `dst_rect`, `render_rect`, and `crop_offset` so blur/glow effects never seam across tiles and VRAM stays well below GPU limits.
+- **Tiled Export Planner (`plan_tiled_export`):** Partitions arbitrary `(total_width, total_height)` exports (`Native`, `4K`, `8K`, `16K+`, or custom px/grid) into bounded `ExportTile` slices (`tile_size.max(256)` + `halo_px` border padding, default `2048px + 64px` halo) with exact `dst_rect`, `render_rect`, and `crop_offset` so tile boundaries stitch seamlessly without seams or oversized GPU textures.
+- **Bounded-Memory Band Streaming (`< 512 MB` at 16K):**
+  - `TiledExportRenderer` renders one tile-row band at a time into a single reusable padded tile buffer (`2176 × 2176 × 4` ≈ `18.9 MB` RGBA8) and a single tile-row strip (`16_384 × 2048 × 4` = `128 MB` RGBA8, or `64 MB` for 16-bit heightmap), streaming scanlines directly into `png::StreamWriter` (`encode.rs`). Total peak RAM for 16K PNG / Multiplane / 16-bit Heightmap stays ~`150 MB`.
+  - Lossless **WebP** exports run through the same bounded tile pipeline and enforce explicit WebP dimension (`<= 16_383 px`) and assembly RAM caps (`ExportError::WebpLimitExceeded`, guiding users to streaming PNG at 16K+).
+  - **Multiplane** streams one transparent RGBA8 PNG per visible layer active on the target `LevelId`, skipping hidden layers.
+  - **16-bit Heightmap** streams big-endian `L16` grayscale PNG bands derived deterministically from terrain splat elevation, water bathymetry depression, cave relief, floor plinths, and pitched architectural roofs.
+- **Pluggable Surface Backend (`SurfaceTileBackend`):**
+  - `SoftwareSurfaceBackend` (`crates/core-render/src/tiled_export/raster_scene.rs`) evaluates world-space terrain splatting and animated water deterministically on CPU for headless CI tests, WASM builds, and fallback.
+  - `WgpuTileSurfaceBackend` (`apps/cartocraft/src/export_gpu/`) executes `terrain_splat_2d.wgsl` and `water_animated_2d.wgsl` on native `wgpu` using a single reusable offscreen `Rgba8Unorm` tile texture and staging readback buffer on a background export worker thread (`apps/cartocraft/src/app/export_worker.rs`).
+- **Crash-Safe Atomic Writes:** All native export outputs (`PNG`, `WebP`, `Multiplane`, `16-bit Heightmap`, and `.dd2vtt` with embedded rendered PNG via `core_format::save_uvtt_atomic`) stream to a sibling `.tmp` file, flush via `sync_all()`, and atomically `rename` into place.
 - **Structural Gizmo Isolation (`AGENTS.md` Section 4.4):**
-  - Export rendering consumes `SceneDocument` + `EvaluatedScene` from `core-render` — it has **zero dependency** on `apps/cartocraft/src/app/viewport/paint_overlays.rs` or `paint_previews.rs`. Selection boxes, `TransformBox` handles, tool previews, and ruler overlays are unreachable from `TiledExportRenderer` (Sprint 2A.4).
-  - **`TraceImageDoc` Exclusion:** `SceneDocument::trace_image` is strictly an editor reference overlay rendered only in the interactive viewport (`paint_scene.rs`) and excluded from both `EvaluatedScene` and `.dd2vtt` / tiled image exports.
+  - `TiledExportRenderer` consumes only `SceneDocument` + `EvaluatedScene` from `core-render` — it has **zero dependency** on `apps/cartocraft/src/app/viewport/paint_overlays.rs` or `paint_previews.rs`. Selection boxes, `TransformBox` handles, tool previews, and ruler overlays are structurally unreachable from export paths.
+  - **`TraceImageDoc` Exclusion:** `SceneDocument::trace_image` is strictly an editor reference overlay rendered only in the interactive viewport (`paint_scene.rs`) and is never read by `TiledExportRenderer` or `.dd2vtt` exports.

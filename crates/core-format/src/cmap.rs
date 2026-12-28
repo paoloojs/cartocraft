@@ -55,6 +55,35 @@ pub fn decode_cmap(bytes: &[u8]) -> Result<SceneDocument, FormatError> {
     Ok(scene)
 }
 
+/// Atomically writes `bytes` to `path` (`temp file -> sync_all -> rename`) so a crash or
+/// power loss can never truncate or corrupt an existing file in place.
+///
+/// # Errors
+/// Returns [`FormatError::Io`] if creating, flushing, or renaming the sibling temp file fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), FormatError> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path.file_name().map_or_else(
+        || "export.tmp".to_string(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    let tmp_path = parent.join(format!(".{file_name}.tmp"));
+
+    {
+        let mut tmp = std::fs::File::create(&tmp_path)?;
+        tmp.write_all(bytes)?;
+        tmp.sync_all()?;
+    }
+
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
 /// Atomically writes a `.cmap` file to disk (`temp file -> sync_all -> rename`)
 /// so a crash or power loss can never corrupt an existing user map.
 ///
@@ -62,24 +91,8 @@ pub fn decode_cmap(bytes: &[u8]) -> Result<SceneDocument, FormatError> {
 /// Returns [`FormatError`] if serialization, flushing, or atomic rename fails.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_cmap_atomic(path: &std::path::Path, scene: &SceneDocument) -> Result<(), FormatError> {
-    use std::io::Write;
-
     let bytes = encode_cmap(scene)?;
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let file_name = path.file_name().map_or_else(
-        || "map.cmap".to_string(),
-        |s| s.to_string_lossy().into_owned(),
-    );
-    let tmp_path = parent.join(format!(".{file_name}.tmp"));
-
-    {
-        let mut tmp = std::fs::File::create(&tmp_path)?;
-        tmp.write_all(&bytes)?;
-        tmp.sync_all()?;
-    }
-
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
+    write_file_atomic(path, &bytes)
 }
 
 /// Reads and decodes a `.cmap` file from disk.
