@@ -13,10 +13,23 @@ mod demo_scene;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_gpu;
 mod selection;
+#[cfg(not(target_arch = "wasm32"))]
+mod smoke_test;
 mod wgpu_viewport;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> eframe::Result {
+fn main() -> std::process::ExitCode {
+    let start_time = std::time::Instant::now();
+    let smoke_cfg = match smoke_test::parse_smoke_test_args(std::env::args().skip(1)) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("CLI argument error: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let exit_handle = smoke_test::SmokeTestExitHandle::new();
+    let runner_exit = exit_handle.clone();
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("CartoCraft — Open-Source Cartography & VTT Core")
@@ -26,11 +39,27 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let run_res = eframe::run_native(
         "CartoCraft",
         native_options,
-        Box::new(|cc| Ok(Box::new(app::CartoCraftApp::new(cc)))),
-    )
+        Box::new(move |cc| {
+            let mut app = app::CartoCraftApp::new(cc);
+            if smoke_cfg.enabled {
+                app = app.with_smoke_test(smoke_test::SmokeTestRunner::new(
+                    smoke_cfg,
+                    start_time,
+                    runner_exit,
+                ));
+            }
+            Ok(Box::new(app))
+        }),
+    );
+
+    if let Err(err) = run_res {
+        eprintln!("CartoCraft failed to start: {err}");
+        return std::process::ExitCode::FAILURE;
+    }
+    exit_handle.exit_code()
 }
 
 #[cfg(target_arch = "wasm32")]

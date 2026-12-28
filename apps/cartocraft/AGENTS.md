@@ -28,3 +28,8 @@
 - **Zero Blocking I/O:** Never scan directories, parse archives, or decode PNG/WebP on the UI thread during startup (`< 250 ms` first frame). Dispatch all asset/thumbnail decodes through `AsyncTextureWorker` under `LruTextureBudget`.
 - **Mandatory History Gate:** Every canvas or Inspector mutation MUST flow through `MvccArena` or `RasterSurfaceHistory` so Undo/Redo is deterministic.
 - **WASM Gate:** Gate native-only APIs (`rfd`, `std::fs`, `NativeAssetIndex`) with `#[cfg(not(target_arch = "wasm32"))]` and verify `cargo check --target wasm32-unknown-unknown --workspace`.
+- **Native CLI Smoke Test:** Verify startup latency, `eframe`/`wgpu` pipeline initialization, and clean self-closing execution via:
+  ```bash
+  cargo run -p cartocraft -- --smoke-test
+  cargo run -p cartocraft -- --smoke-test --max-startup-ms 250
+  ```

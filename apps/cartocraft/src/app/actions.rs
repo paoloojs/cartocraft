@@ -1,10 +1,13 @@
-//! Clipboard and selection manipulation commands.
+//! Clipboard, selection, floor boolean commit, and asset search commands.
 
 use super::CartoCraftApp;
+use crate::arch_tools::{FloorBoolMode, apply_floor_boolean_op};
 use crate::selection::{
     build_clipboard_bundle, delete_selection, flip_selection, group_selection,
     paste_clipboard_bundle, ungroup_selection,
 };
+use core_assets::AssetEntry;
+use core_geom::Polygon2D;
 use core_schema::ClipboardBundle;
 use glam::Vec2;
 
@@ -101,5 +104,60 @@ impl CartoCraftApp {
                 "Flipped selection vertically".to_string()
             };
         }
+    }
+
+    pub(crate) fn commit_floor_polygon(&mut self, poly: Polygon2D) {
+        let floor_layer = self.effective_floor_layer();
+        let wall_layer = self.effective_draw_layer();
+        let res = apply_floor_boolean_op(
+            &mut self.arena,
+            &self.scene,
+            self.active_level,
+            (floor_layer, wall_layer),
+            poly,
+            &self.floor_cfg,
+        );
+        if !res.created_floors.is_empty() || res.replaced_floors > 0 {
+            self.selection.selected = res.created_floors.clone();
+            let op_name = match self.floor_cfg.mode {
+                FloorBoolMode::Union => "Unioned",
+                FloorBoolMode::Subtract => "Subtracted",
+            };
+            self.status_message = format!(
+                "{op_name} floor -> {} floor(s), {} auto-wall(s) (Ctrl+Z to undo)",
+                res.created_floors.len(),
+                res.created_walls.len()
+            );
+        } else {
+            self.status_message = "Floor boolean produced no changes".to_string();
+        }
+    }
+
+    pub(crate) fn refresh_asset_search(&mut self) {
+        let base: Vec<AssetEntry> = self
+            .memory_catalog
+            .search(&self.asset_search_query, 100)
+            .into_iter()
+            .filter(|e| {
+                self.asset_category_filter
+                    .is_none_or(|cat| e.category == cat)
+            })
+            .collect();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let results = {
+            let mut combined = base;
+            if let Some(idx) = &self.native_index
+                && let Ok(hits) =
+                    idx.search(&self.asset_search_query, self.asset_category_filter, 100)
+            {
+                combined.extend(hits);
+            }
+            combined
+        };
+        #[cfg(target_arch = "wasm32")]
+        let results = base;
+
+        self.asset_results = results;
     }
 }
