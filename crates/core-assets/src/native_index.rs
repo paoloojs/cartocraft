@@ -403,6 +403,18 @@ impl NativeAssetIndex {
         Ok(packs)
     }
 
+    /// Resolves the filesystem path for a registered pack ID.
+    #[must_use]
+    pub fn pack_source_path(&self, pack_id: PackId) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT source_path FROM packs WHERE id = ?1",
+                params![pack_id.0 as i64],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
     /// Returns the total number of indexed assets.
     ///
     /// # Errors

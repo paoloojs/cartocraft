@@ -235,6 +235,170 @@ fn interp(a: f32, b: f32, threshold: f32) -> f32 {
     }
 }
 
+/// Paintable 2D scalar field (`0.0..=1.0`) supporting smooth disc sculpting and
+/// Marching Squares contour / closed-loop extraction for `CaveBrush` and `WaterBrush`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ScalarField2D {
+    /// Grid column count.
+    pub width: usize,
+    /// Grid row count.
+    pub height: usize,
+    /// World pixel spacing between adjacent grid samples.
+    pub cell_size: f32,
+    /// Row-major scalar values in `0.0..=1.0` (`len == width * height`).
+    pub values: Vec<f32>,
+}
+
+impl ScalarField2D {
+    /// Allocates a uniform scalar field filled with `initial` (clamped to `0.0..=1.0`).
+    #[must_use]
+    pub fn new(width: usize, height: usize, cell_size: f32, initial: f32) -> Self {
+        let w = width.max(2);
+        let h = height.max(2);
+        Self {
+            width: w,
+            height: h,
+            cell_size: cell_size.max(2.0),
+            values: vec![initial.clamp(0.0, 1.0); w * h],
+        }
+    }
+
+    /// Paints a smooth cubic-falloff circular brush onto the field (`delta > 0` raises, `< 0` lowers).
+    /// Returns `true` if any cell changed.
+    pub fn paint_disc(&mut self, world_center: Vec2, radius: f32, delta: f32) -> bool {
+        let r = radius.max(self.cell_size * 0.5);
+        let cs = self.cell_size;
+        let min_x = (((world_center.x - r) / cs).floor() as isize).max(0) as usize;
+        let max_x =
+            (((world_center.x + r) / cs).ceil() as isize).min(self.width as isize - 1) as usize;
+        let min_y = (((world_center.y - r) / cs).floor() as isize).max(0) as usize;
+        let max_y =
+            (((world_center.y + r) / cs).ceil() as isize).min(self.height as isize - 1) as usize;
+
+        let mut changed = false;
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let p = Vec2::new(x as f32 * cs, y as f32 * cs);
+                let dist = p.distance(world_center);
+                if dist >= r {
+                    continue;
+                }
+                let t = 1.0 - (dist / r);
+                let falloff = t * t * (3.0 - 2.0 * t); // smoothstep
+                let idx = y * self.width + x;
+                let prev = self.values[idx];
+                let next = (prev + delta * falloff).clamp(0.0, 1.0);
+                if (next - prev).abs() > 1e-4 {
+                    self.values[idx] = next;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Extracts raw Marching Squares iso-contour segments at `threshold`.
+    #[must_use]
+    pub fn contour_segments(&self, threshold: f32) -> Vec<(Vec2, Vec2)> {
+        marching_squares_segments(
+            self.width,
+            self.height,
+            &self.values,
+            threshold,
+            self.cell_size,
+        )
+    }
+
+    /// Chains Marching Squares contour segments into continuous polylines/closed loops.
+    #[must_use]
+    pub fn contour_polylines(&self, threshold: f32) -> Vec<Vec<Vec2>> {
+        let raw = self.contour_segments(threshold);
+        chain_segments_into_polylines(&raw, self.cell_size * 0.08)
+    }
+
+    /// Packs the scalar field into normalized `0..=255` `u8` bytes (suitable for `R8Unorm` / `RGBA8` GPU upload).
+    #[must_use]
+    pub fn to_r8_bytes(&self) -> Vec<u8> {
+        self.values
+            .iter()
+            .map(|&v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect()
+    }
+}
+
+/// Chains unordered 2D line segments into continuous polylines/closed loops by endpoint proximity.
+#[must_use]
+pub fn chain_segments_into_polylines(segments: &[(Vec2, Vec2)], tol: f32) -> Vec<Vec<Vec2>> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let tol_sq = tol.max(1e-3) * tol.max(1e-3);
+    let mut used = vec![false; segments.len()];
+    let mut loops = Vec::new();
+
+    for start_idx in 0..segments.len() {
+        if used[start_idx] {
+            continue;
+        }
+        used[start_idx] = true;
+        let (sa, sb) = segments[start_idx];
+        let mut chain = vec![sa, sb];
+
+        // Extend forward from chain end
+        loop {
+            let tail = chain[chain.len() - 1];
+            let mut found: Option<(usize, Vec2)> = None;
+            for (i, &(a, b)) in segments.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                if a.distance_squared(tail) <= tol_sq {
+                    found = Some((i, b));
+                    break;
+                } else if b.distance_squared(tail) <= tol_sq {
+                    found = Some((i, a));
+                    break;
+                }
+            }
+            if let Some((i, next_pt)) = found {
+                used[i] = true;
+                chain.push(next_pt);
+            } else {
+                break;
+            }
+        }
+
+        // Extend backward from chain head
+        loop {
+            let head = chain[0];
+            let mut found: Option<(usize, Vec2)> = None;
+            for (i, &(a, b)) in segments.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                if b.distance_squared(head) <= tol_sq {
+                    found = Some((i, a));
+                    break;
+                } else if a.distance_squared(head) <= tol_sq {
+                    found = Some((i, b));
+                    break;
+                }
+            }
+            if let Some((i, prev_pt)) = found {
+                used[i] = true;
+                chain.insert(0, prev_pt);
+            } else {
+                break;
+            }
+        }
+
+        if chain.len() >= 2 {
+            loops.push(chain);
+        }
+    }
+    loops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +430,11 @@ mod tests {
         field[2 * w + 2] = 1.0;
         let segs = marching_squares_segments(w, h, &field, 0.5, 10.0);
         assert_eq!(segs.len(), 4);
+
+        let mut sf = ScalarField2D::new(16, 16, 16.0, 0.0);
+        assert!(sf.paint_disc(Vec2::new(128.0, 128.0), 48.0, 1.0));
+        let loops = sf.contour_polylines(0.5);
+        assert_eq!(loops.len(), 1);
+        assert!(loops[0].len() >= 8);
     }
 }

@@ -9,8 +9,8 @@ use core_geom::{
 };
 use core_history::MvccArena;
 use core_schema::{
-    ColorRgba, EntityId, EntityPayload, FloorPolyEntity, LayerDoc, LayerId, LevelId, LightEntity,
-    PathEntity, PortalEntity, RoofEntity, TokenEntity,
+    ColorRgba, EntityId, EntityPayload, FloorPolyEntity, LabelEntity, LayerDoc, LayerId, LevelId,
+    LightEntity, PathEntity, PortalEntity, RoofEntity, StampEntity, TokenEntity,
 };
 use glam::Vec2;
 use std::collections::HashMap;
@@ -71,6 +71,10 @@ pub struct EvaluatedScene {
     pub floors: Vec<(EntityId, f32, FloorPolyEntity)>,
     /// Active paths `(id, layer_opacity, path)` in layer Z-order.
     pub paths: Vec<(EntityId, f32, PathEntity)>,
+    /// Active placed stamps/props `(id, layer_opacity, stamp)` in layer Z-order.
+    pub stamps: Vec<(EntityId, f32, StampEntity)>,
+    /// Active cartographic text labels `(id, layer_opacity, label)` in layer Z-order.
+    pub labels: Vec<(EntityId, f32, LabelEntity)>,
     /// Active wall segments `(id, layer_opacity, a, b)` on this level.
     pub walls: Vec<(EntityId, f32, Vec2, Vec2)>,
     /// Active portals `(id, layer_opacity, portal)` (doors/windows) on this level.
@@ -129,6 +133,8 @@ pub fn evaluate_scene_filtered(
     let mut barriers: Vec<WallSegment> = Vec::new();
     let mut floors = Vec::new();
     let mut paths = Vec::new();
+    let mut stamps = Vec::new();
+    let mut labels = Vec::new();
     let mut walls = Vec::new();
     let mut portals = Vec::new();
     let mut roofs = Vec::new();
@@ -139,6 +145,8 @@ pub fn evaluate_scene_filtered(
         match payload {
             EntityPayload::Floor(f) => floors.push((id, opacity, f.clone())),
             EntityPayload::Path(p) => paths.push((id, opacity, p.clone())),
+            EntityPayload::Stamp(s) => stamps.push((id, opacity, s.clone())),
+            EntityPayload::Label(lb) => labels.push((id, opacity, lb.clone())),
             EntityPayload::Wall(w) => {
                 barriers.push(w.to_segment(id.0, level_bit));
                 walls.push((id, opacity, w.a, w.b));
@@ -214,6 +222,8 @@ pub fn evaluate_scene_filtered(
     EvaluatedScene {
         floors,
         paths,
+        stamps,
+        labels,
         walls,
         portals,
         roofs,

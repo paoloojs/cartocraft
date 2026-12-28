@@ -8,8 +8,10 @@
 
 mod app;
 mod arch_tools;
+mod creative_tools;
 mod demo_scene;
 mod selection;
+mod wgpu_viewport;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {

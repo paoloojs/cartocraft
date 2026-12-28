@@ -6,6 +6,12 @@ use crate::arch_tools::{
     compute_portal_preview, insert_wall_with_topology, make_floor_circle, make_floor_rect,
     place_portal_atomic, place_roof_atomic, snap_wall_point, split_wall_at_point,
 };
+use crate::creative_tools::{
+    CaveBrushConfig, ObjectToolConfig, PathToolConfig, RasterSurfaceHistory, ScatterToolConfig,
+    TerrainBrushConfig, TextToolConfig, WaterBrushConfig, place_label_atomic, place_path_atomic,
+    place_stamp_atomic, scatter_stamps_atomic, sync_cave_marching_squares_walls,
+    synthesize_demo_blueprint_rgba,
+};
 use crate::demo_scene::build_starter_scene;
 use crate::selection::{
     ActiveDrag, ScaleCorner, SelectionState, box_select_scoped, build_clipboard_bundle,
@@ -13,25 +19,34 @@ use crate::selection::{
     hit_test_scoped, paste_clipboard_bundle, rotate_handle_pos, selection_bounds,
     ungroup_selection,
 };
-use core_assets::{AssetCategory, AssetEntry, MemoryAssetCatalog};
+use crate::wgpu_viewport::{
+    TerrainUploadPayload, ViewportGpuCallback, WaterUploadPayload, init_viewport_gpu_resources,
+};
+use core_assets::{
+    AssetCategory, AssetEntry, AsyncTextureWorker, LruTextureBudget, MemoryAssetCatalog,
+    TextureDecodeRequest, builtin_starter_entries,
+};
 use core_geom::{
-    DoorState, Polygon2D, RoofStyle, SenseBlock, WallDirection, evaluate_roof,
-    project_point_on_segment, snap_to_grid_point, triangulate_polygon,
+    DoorState, Polygon2D, RoofStyle, SenseBlock, WallDirection, curved_text_glyph_transforms,
+    evaluate_roof, project_point_on_segment, snap_to_grid_point, tessellate_polar_path,
+    triangulate_polygon,
 };
 use core_history::{MvccArena, VersionedRecord};
 use core_math::{Aabb2, DistanceMetric, GridKind};
 use core_render::{
-    Camera2D, evaluate_ghost_level, evaluate_scene_filtered, plan_tiled_export, shade_roof_color,
+    Camera2D, TerrainSplatUniform, WaterAnimatedUniform, evaluate_ghost_level,
+    evaluate_scene_filtered, plan_tiled_export, shade_roof_color,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use core_schema::TokenEntity;
 use core_schema::{
-    BlendMode, ClipboardBundle, ColorRgba, EntityPayload, LayerId, LayerKind, LevelId, LightEntity,
-    PortalKind, SceneDocument,
+    AssetId, BiomePreset, BlendMode, ClipboardBundle, ColorRgba, EntityPayload, LayerId, LayerKind,
+    LevelId, LightEntity, PortalKind, SceneDocument, TraceImageDoc,
 };
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2 as EguiVec2};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
 use glam::Vec2;
+use std::collections::HashMap;
 
 #[cfg(not(target_arch = "wasm32"))]
 use core_assets::is_gdpc_file;
@@ -50,6 +65,13 @@ enum ActiveTool {
     DrawWall,
     Portal,
     Roof,
+    Object,
+    Scatter,
+    Path,
+    TerrainBrush,
+    CaveBrush,
+    WaterBrush,
+    Text,
     PlaceLight,
     MeasureRuler,
 }
@@ -83,12 +105,32 @@ pub struct CartoCraftApp {
     wall_cfg: WallToolConfig,
     portal_cfg: PortalToolConfig,
     roof_cfg: RoofToolConfig,
+    object_cfg: ObjectToolConfig,
+    scatter_cfg: ScatterToolConfig,
+    path_cfg: PathToolConfig,
+    terrain_cfg: TerrainBrushConfig,
+    cave_cfg: CaveBrushConfig,
+    water_cfg: WaterBrushConfig,
+    text_cfg: TextToolConfig,
     floor_drag: Option<(Vec2, Vec2)>,
     floor_poly_pts: Vec<Vec2>,
+    path_draft_pts: Vec<Vec2>,
     pending_wall_start: Option<Vec2>,
     portal_free_drag: Option<(Vec2, Vec2)>,
     roof_drag: Option<(Vec2, Vec2)>,
     ruler_points: Option<(Vec2, Vec2)>,
+    terrain_stroke_before: Option<(Vec<u8>, Vec<u8>)>,
+    water_stroke_before: Option<Vec<u8>>,
+    cave_stroke_before: Option<Vec<u8>>,
+    raster_history: RasterSurfaceHistory,
+    gpu_pipeline_ready: bool,
+    last_uploaded_terrain_rev: u64,
+    last_uploaded_water_rev: u64,
+    frame_index: u64,
+    tex_worker: AsyncTextureWorker,
+    tex_budget: LruTextureBudget,
+    gpu_textures: HashMap<AssetId, egui::TextureHandle>,
+    trace_tex: Option<egui::TextureHandle>,
     new_layer_name: String,
     new_layer_kind: LayerKind,
     new_level_name: String,
@@ -108,7 +150,8 @@ pub struct CartoCraftApp {
 impl CartoCraftApp {
     /// Initializes CartoCraft with zero blocking disk I/O (`< 200 ms` boot).
     #[must_use]
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let gpu_pipeline_ready = init_viewport_gpu_resources(cc);
         let (scene, arena) = build_starter_scene();
 
         // 3-column dock layout: Left (Layers & Levels) | Center (Viewport) | Right (Inspector, Assets, History)
@@ -132,6 +175,12 @@ impl CartoCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         let native_index = NativeAssetIndex::open_in_memory().ok();
 
+        let mut memory_catalog = MemoryAssetCatalog::new();
+        for entry in builtin_starter_entries() {
+            memory_catalog.push(entry);
+        }
+        let initial_results = memory_catalog.search("", 100);
+
         Self {
             dock_state,
             scene,
@@ -150,23 +199,43 @@ impl CartoCraftApp {
             wall_cfg: WallToolConfig::default(),
             portal_cfg: PortalToolConfig::default(),
             roof_cfg: RoofToolConfig::default(),
+            object_cfg: ObjectToolConfig::default(),
+            scatter_cfg: ScatterToolConfig::default(),
+            path_cfg: PathToolConfig::default(),
+            terrain_cfg: TerrainBrushConfig::default(),
+            cave_cfg: CaveBrushConfig::default(),
+            water_cfg: WaterBrushConfig::default(),
+            text_cfg: TextToolConfig::default(),
             floor_drag: None,
             floor_poly_pts: Vec::new(),
+            path_draft_pts: Vec::new(),
             pending_wall_start: None,
             portal_free_drag: None,
             roof_drag: None,
             ruler_points: None,
+            terrain_stroke_before: None,
+            water_stroke_before: None,
+            cave_stroke_before: None,
+            raster_history: RasterSurfaceHistory::default(),
+            gpu_pipeline_ready,
+            last_uploaded_terrain_rev: 0,
+            last_uploaded_water_rev: 0,
+            frame_index: 0,
+            tex_worker: AsyncTextureWorker::new(),
+            tex_budget: LruTextureBudget::new(64 * 1024 * 1024),
+            gpu_textures: HashMap::new(),
+            trace_tex: None,
             new_layer_name: "New Layer".to_string(),
             new_layer_kind: LayerKind::Object,
             new_level_name: "New Level".to_string(),
             status_message:
-                "Ready — Select/drag entities or West Stone Pillar (double-click to Enter Group, double-click doors to toggle)"
+                "Ready — wgpu 8-slot terrain & animated water active; use F/W/P/R/O/S/A/T/C/B/X tools"
                     .to_string(),
             snapshot_name_buf: "Checkpoint 1".to_string(),
             asset_search_query: String::new(),
             asset_category_filter: None,
-            asset_results: Vec::new(),
-            memory_catalog: MemoryAssetCatalog::new(),
+            asset_results: initial_results,
+            memory_catalog,
             background_tex: None,
             #[cfg(not(target_arch = "wasm32"))]
             native_index,
@@ -227,9 +296,128 @@ impl CartoCraftApp {
     fn clear_tool_drafts(&mut self) {
         self.floor_drag = None;
         self.floor_poly_pts.clear();
+        self.path_draft_pts.clear();
         self.pending_wall_start = None;
         self.portal_free_drag = None;
         self.roof_drag = None;
+    }
+
+    fn pump_async_texture_uploads(&mut self, ctx: &egui::Context) {
+        self.frame_index = self.frame_index.saturating_add(1);
+        for img in self.tex_worker.drain_ready(8) {
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [img.width as usize, img.height as usize],
+                &img.rgba,
+            );
+            let handle = ctx.load_texture(
+                format!("asset_tex_{}", img.id.0),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            let evicted = self
+                .tex_budget
+                .insert(img.id, img.byte_size(), self.frame_index);
+            self.gpu_textures.insert(img.id, handle);
+            for old_id in evicted {
+                self.gpu_textures.remove(&old_id);
+            }
+        }
+    }
+
+    fn ensure_asset_texture(
+        &mut self,
+        id: AssetId,
+        thumbnail_max_dim: Option<u32>,
+    ) -> Option<egui::TextureId> {
+        if let Some(handle) = self.gpu_textures.get(&id) {
+            self.tex_budget.touch(id, self.frame_index);
+            return Some(handle.id());
+        }
+        let (source_path, byte_offset, byte_size) =
+            if let Some(entry) = self.asset_results.iter().find(|e| e.id == id) {
+                #[cfg(not(target_arch = "wasm32"))]
+                let sp = self
+                    .native_index
+                    .as_ref()
+                    .and_then(|idx| idx.pack_source_path(entry.pack_id));
+                #[cfg(target_arch = "wasm32")]
+                let sp: Option<String> = None;
+                (sp, entry.byte_offset, entry.byte_size)
+            } else {
+                (None, 0, 0)
+            };
+        self.tex_worker.request(TextureDecodeRequest {
+            id,
+            source_path,
+            byte_offset,
+            byte_size,
+            thumbnail_max_dim,
+        });
+        None
+    }
+
+    fn load_demo_trace_blueprint(&mut self, ctx: &egui::Context) {
+        let (w, h) = (800usize, 600usize);
+        let rgba = synthesize_demo_blueprint_rgba(w, h);
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+        self.trace_tex = Some(ctx.load_texture(
+            "trace_blueprint_tex",
+            color_img,
+            egui::TextureOptions::LINEAR,
+        ));
+        self.scene.trace_image = Some(TraceImageDoc {
+            visible: true,
+            locked: false,
+            opacity: 0.42,
+            offset: Vec2::new(120.0, 120.0),
+            scale: 1.5,
+            label: "Demo Architectural Blueprint".to_string(),
+            image_png: None,
+        });
+        self.status_message = "Loaded procedural TraceImage blueprint (non-exportable)".to_string();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_trace_image_dialog(&mut self, ctx: &egui::Context) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Reference Images", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            self.status_message = "Failed to read TraceImage file".to_string();
+            return;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            self.status_message = "Unsupported TraceImage format".to_string();
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+            [rgba.width() as usize, rgba.height() as usize],
+            rgba.as_raw(),
+        );
+        self.trace_tex = Some(ctx.load_texture(
+            "trace_blueprint_tex",
+            color_img,
+            egui::TextureOptions::LINEAR,
+        ));
+        let label = path.file_name().map_or_else(
+            || "Trace Image".to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        );
+        self.scene.trace_image = Some(TraceImageDoc {
+            visible: true,
+            locked: false,
+            opacity: 0.45,
+            offset: Vec2::ZERO,
+            scale: 1.0,
+            label,
+            image_png: Some(bytes),
+        });
+        self.status_message =
+            "Loaded TraceImage reference overlay (excluded from exports)".to_string();
     }
 
     fn commit_floor_polygon(&mut self, poly: Polygon2D) {
@@ -260,14 +448,7 @@ impl CartoCraftApp {
     }
 
     fn refresh_asset_search(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(idx) = &self.native_index
-            && let Ok(hits) = idx.search(&self.asset_search_query, self.asset_category_filter, 100)
-        {
-            self.asset_results = hits;
-            return;
-        }
-        self.asset_results = self
+        let base: Vec<AssetEntry> = self
             .memory_catalog
             .search(&self.asset_search_query, 100)
             .into_iter()
@@ -276,6 +457,22 @@ impl CartoCraftApp {
                     .is_none_or(|cat| e.category == cat)
             })
             .collect();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let results = {
+            let mut combined = base;
+            if let Some(idx) = &self.native_index
+                && let Ok(hits) =
+                    idx.search(&self.asset_search_query, self.asset_category_filter, 100)
+            {
+                combined.extend(hits);
+            }
+            combined
+        };
+        #[cfg(target_arch = "wasm32")]
+        let results = base;
+
+        self.asset_results = results;
     }
 
     fn copy_selection(&mut self, ctx: &egui::Context) {
@@ -646,6 +843,9 @@ impl CartoCraftApp {
                 } else if !self.floor_poly_pts.is_empty() || self.floor_drag.take().is_some() {
                     self.floor_poly_pts.clear();
                     self.status_message = "Cancelled floor shape".to_string();
+                } else if !self.path_draft_pts.is_empty() {
+                    self.path_draft_pts.clear();
+                    self.status_message = "Cancelled path draft".to_string();
                 } else if self.roof_drag.take().is_some() {
                     self.status_message = "Cancelled roof placement".to_string();
                 } else if self.portal_free_drag.take().is_some() {
@@ -657,13 +857,28 @@ impl CartoCraftApp {
                 }
             }
 
-            if ctx.input(|i| i.key_pressed(egui::Key::Enter))
-                && self.tool == ActiveTool::FloorShape
-                && self.floor_cfg.shape == FloorShapeKind::Polygon
-                && self.floor_poly_pts.len() >= 3
-            {
-                let pts = std::mem::take(&mut self.floor_poly_pts);
-                self.commit_floor_polygon(Polygon2D::from_exterior(pts));
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if self.tool == ActiveTool::FloorShape
+                    && self.floor_cfg.shape == FloorShapeKind::Polygon
+                    && self.floor_poly_pts.len() >= 3
+                {
+                    let pts = std::mem::take(&mut self.floor_poly_pts);
+                    self.commit_floor_polygon(Polygon2D::from_exterior(pts));
+                } else if self.tool == ActiveTool::Path && self.path_draft_pts.len() >= 2 {
+                    let pts = std::mem::take(&mut self.path_draft_pts);
+                    let layer = self.effective_floor_layer();
+                    if let Some(id) = place_path_atomic(
+                        &mut self.arena,
+                        self.active_level,
+                        layer,
+                        pts,
+                        &self.path_cfg,
+                    ) {
+                        self.selection.selected = vec![id];
+                        self.status_message =
+                            "Committed Chaikin + polar stroked path (Ctrl+Z to undo)".to_string();
+                    }
+                }
             }
 
             // Single-key tool hotkeys
@@ -687,6 +902,34 @@ impl CartoCraftApp {
                 self.clear_tool_drafts();
                 self.tool = ActiveTool::Roof;
             }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::O)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::Object;
+            }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::S)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::Scatter;
+            }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::A)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::Path;
+            }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::T)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::TerrainBrush;
+            }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::C)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::CaveBrush;
+            }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::B)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::WaterBrush;
+            }
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::X)) {
+                self.clear_tool_drafts();
+                self.tool = ActiveTool::Text;
+            }
             if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::L)) {
                 self.clear_tool_drafts();
                 self.tool = ActiveTool::PlaceLight;
@@ -704,6 +947,15 @@ impl CartoCraftApp {
                     self.portal_cfg.freestanding_angle_deg =
                         (self.portal_cfg.freestanding_angle_deg + 15.0).rem_euclid(360.0);
                 }
+            } else if self.tool == ActiveTool::Object {
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Q)) {
+                    self.object_cfg.rotation_deg =
+                        (self.object_cfg.rotation_deg - 15.0).rem_euclid(360.0);
+                }
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::E)) {
+                    self.object_cfg.rotation_deg =
+                        (self.object_cfg.rotation_deg + 15.0).rem_euclid(360.0);
+                }
             }
         }
     }
@@ -712,6 +964,19 @@ impl CartoCraftApp {
 impl eframe::App for CartoCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.pump_async_texture_uploads(&ctx);
+        if self.tex_worker.pending_count() > 0 {
+            ctx.request_repaint();
+        }
+        // Keep animated UV water shader smoothly running when water exists on the map
+        if self
+            .scene
+            .water
+            .as_ref()
+            .is_some_and(|w| w.field.values.iter().any(|&v| v >= 0.45))
+        {
+            ctx.request_repaint();
+        }
         self.handle_shortcuts(&ctx);
         self.selection.prune_stale(&self.arena, self.active_level);
 
@@ -836,19 +1101,6 @@ impl eframe::App for CartoCraftApp {
                 });
 
                 ui.separator();
-                let prev_tool = self.tool;
-                ui.selectable_value(&mut self.tool, ActiveTool::Select, "Select (V)");
-                ui.selectable_value(&mut self.tool, ActiveTool::FloorShape, "Floor (F)");
-                ui.selectable_value(&mut self.tool, ActiveTool::DrawWall, "Wall (W)");
-                ui.selectable_value(&mut self.tool, ActiveTool::Portal, "Portal (P)");
-                ui.selectable_value(&mut self.tool, ActiveTool::Roof, "Roof (R)");
-                ui.selectable_value(&mut self.tool, ActiveTool::PlaceLight, "Light (L)");
-                ui.selectable_value(&mut self.tool, ActiveTool::MeasureRuler, "Measure (M)");
-                if self.tool != prev_tool {
-                    self.clear_tool_drafts();
-                }
-
-                ui.separator();
                 ui.checkbox(&mut self.show_grid, "Grid");
                 ui.checkbox(&mut self.show_lighting, "Lights");
                 ui.checkbox(&mut self.show_vision, "LoS");
@@ -891,6 +1143,31 @@ impl eframe::App for CartoCraftApp {
                         "16K Tiled Export Planner: {} tiles (2048px + 64px halo)",
                         tiles.len()
                     );
+                }
+            });
+
+            // Dedicated wrapping Tool Strip (never clips horizontally at any window width)
+            ui.horizontal_wrapped(|ui| {
+                let prev_tool = self.tool;
+                ui.selectable_value(&mut self.tool, ActiveTool::Select, "Select (V)");
+                ui.separator();
+                ui.selectable_value(&mut self.tool, ActiveTool::FloorShape, "Floor (F)");
+                ui.selectable_value(&mut self.tool, ActiveTool::DrawWall, "Wall (W)");
+                ui.selectable_value(&mut self.tool, ActiveTool::Portal, "Portal (P)");
+                ui.selectable_value(&mut self.tool, ActiveTool::Roof, "Roof (R)");
+                ui.separator();
+                ui.selectable_value(&mut self.tool, ActiveTool::Object, "Object (O)");
+                ui.selectable_value(&mut self.tool, ActiveTool::Scatter, "Scatter (S)");
+                ui.selectable_value(&mut self.tool, ActiveTool::Path, "Path (A)");
+                ui.selectable_value(&mut self.tool, ActiveTool::TerrainBrush, "Terrain (T)");
+                ui.selectable_value(&mut self.tool, ActiveTool::CaveBrush, "Cave (C)");
+                ui.selectable_value(&mut self.tool, ActiveTool::WaterBrush, "Water (B)");
+                ui.selectable_value(&mut self.tool, ActiveTool::Text, "Text (X)");
+                ui.separator();
+                ui.selectable_value(&mut self.tool, ActiveTool::PlaceLight, "Light (L)");
+                ui.selectable_value(&mut self.tool, ActiveTool::MeasureRuler, "Ruler (M)");
+                if self.tool != prev_tool {
+                    self.clear_tool_drafts();
                 }
             });
 
@@ -1096,6 +1373,249 @@ impl eframe::App for CartoCraftApp {
                                 self.roof_cfg.color = col;
                             }
                         }
+                    });
+                }
+                ActiveTool::Object => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("ObjectTool:");
+                        let name = self
+                            .asset_results
+                            .iter()
+                            .find(|e| e.id == self.object_cfg.asset)
+                            .map_or_else(
+                                || format!("Asset #{}", self.object_cfg.asset.0),
+                                |e| e.name.clone(),
+                            );
+                        ui.label(format!("Stamp: {name}"));
+                        ui.add(
+                            egui::Slider::new(&mut self.object_cfg.scale, 0.25..=3.5).text("Scale"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.object_cfg.rotation_deg, 0.0..=345.0)
+                                .step_by(15.0)
+                                .text("Rot° (Q/E)"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.object_cfg.opacity, 0.1..=1.0)
+                                .text("Alpha"),
+                        );
+                        for (lbl, col) in [
+                            ("None", ColorRgba::WHITE),
+                            ("Warm", ColorRgba::new(1.0, 0.86, 0.72, 1.0)),
+                            ("Moss", ColorRgba::new(0.75, 0.98, 0.75, 1.0)),
+                            ("Frost", ColorRgba::new(0.75, 0.90, 1.0, 1.0)),
+                        ] {
+                            if ui
+                                .selectable_label(self.object_cfg.tint == col, lbl)
+                                .clicked()
+                            {
+                                self.object_cfg.tint = col;
+                            }
+                        }
+                    });
+                }
+                ActiveTool::Scatter => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("ScatterTool (Poisson-Disc):");
+                        ui.label(format!("Palette: {} stamps", self.scatter_cfg.assets.len()));
+                        ui.add(
+                            egui::Slider::new(&mut self.scatter_cfg.brush_radius, 40.0..=360.0)
+                                .text("Radius"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.scatter_cfg.min_spacing, 20.0..=140.0)
+                                .text("Spacing"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.scatter_cfg.scale_min, 0.4..=1.8)
+                                .text("Min Scale"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.scatter_cfg.scale_max, 0.5..=2.4)
+                                .text("Max Scale"),
+                        );
+                        ui.checkbox(&mut self.scatter_cfg.random_rotation, "Rand Rot");
+                    });
+                }
+                ActiveTool::Path => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("PathTool (Chaikin + Polar):");
+                        ui.add(
+                            egui::Slider::new(&mut self.path_cfg.width, 6.0..=140.0).text("Width"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.path_cfg.smooth_iterations, 0..=4)
+                                .text("Chaikin"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.path_cfg.taper, 0.0..=0.45).text("Taper"),
+                        );
+                        ui.checkbox(&mut self.path_cfg.closed, "Closed");
+                        ui.checkbox(&mut self.path_cfg.is_river, "River");
+                        for (lbl, col) in [
+                            ("Road", ColorRgba::new(0.50, 0.41, 0.30, 0.92)),
+                            ("Cobble", ColorRgba::new(0.45, 0.46, 0.50, 0.95)),
+                            ("River", ColorRgba::new(0.18, 0.46, 0.68, 0.88)),
+                            ("Cliff", ColorRgba::new(0.32, 0.28, 0.26, 0.95)),
+                        ] {
+                            if ui
+                                .selectable_label(self.path_cfg.color == col, lbl)
+                                .clicked()
+                            {
+                                self.path_cfg.color = col;
+                                self.path_cfg.is_river = lbl == "River";
+                            }
+                        }
+                        if self.path_draft_pts.len() >= 2
+                            && ui.button("Finish Path (Enter)").clicked()
+                        {
+                            let pts = std::mem::take(&mut self.path_draft_pts);
+                            let layer = self.effective_floor_layer();
+                            if let Some(id) = place_path_atomic(
+                                &mut self.arena,
+                                self.active_level,
+                                layer,
+                                pts,
+                                &self.path_cfg,
+                            ) {
+                                self.selection.selected = vec![id];
+                            }
+                        }
+                    });
+                }
+                ActiveTool::TerrainBrush => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("TerrainBrush (8-Slot GPU):");
+                        if let Some(terrain) = &mut self.scene.terrain {
+                            let mut biome = terrain.biome;
+                            egui::ComboBox::from_id_salt("terrain_biome_box")
+                                .selected_text(biome.label())
+                                .width(130.0)
+                                .show_ui(ui, |ui| {
+                                    for b in BiomePreset::ALL {
+                                        ui.selectable_value(&mut biome, b, b.label());
+                                    }
+                                });
+                            if biome != terrain.biome {
+                                terrain.set_biome(biome);
+                            }
+                            ui.separator();
+                            for (idx, slot) in terrain.slots.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.terrain_cfg.slot_index,
+                                    idx,
+                                    format!("{}:{}", idx + 1, slot.name),
+                                );
+                            }
+                        }
+                        ui.separator();
+                        ui.add(
+                            egui::Slider::new(&mut self.terrain_cfg.radius, 24.0..=320.0)
+                                .text("Radius"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.terrain_cfg.strength, 0.05..=1.0)
+                                .text("Strength"),
+                        );
+                        if ui.small_button("Undo Brush").clicked()
+                            && self.raster_history.undo(
+                                self.scene.terrain.as_mut(),
+                                self.scene.water.as_mut(),
+                                self.scene.cave.as_mut(),
+                            )
+                        {
+                            self.status_message = "Undid raster brush stroke".to_string();
+                        }
+                        if ui.small_button("Redo Brush").clicked()
+                            && self.raster_history.redo(
+                                self.scene.terrain.as_mut(),
+                                self.scene.water.as_mut(),
+                                self.scene.cave.as_mut(),
+                            )
+                        {
+                            self.status_message = "Redid raster brush stroke".to_string();
+                        }
+                    });
+                }
+                ActiveTool::CaveBrush => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("CaveBrush (Marching Squares):");
+                        ui.selectable_value(&mut self.cave_cfg.carve, true, "Carve (+)");
+                        ui.selectable_value(&mut self.cave_cfg.carve, false, "Fill (-)");
+                        ui.checkbox(&mut self.cave_cfg.auto_walls, "Auto LoS Walls");
+                        ui.add(
+                            egui::Slider::new(&mut self.cave_cfg.radius, 24.0..=240.0)
+                                .text("Radius"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.cave_cfg.strength, 0.1..=1.0)
+                                .text("Strength"),
+                        );
+                        if ui.small_button("Undo Brush").clicked()
+                            && self.raster_history.undo(
+                                self.scene.terrain.as_mut(),
+                                self.scene.water.as_mut(),
+                                self.scene.cave.as_mut(),
+                            )
+                            && let Some(cave) = &self.scene.cave
+                        {
+                            let wl = self.effective_draw_layer();
+                            sync_cave_marching_squares_walls(
+                                &mut self.arena,
+                                self.active_level,
+                                wl,
+                                cave,
+                            );
+                        }
+                    });
+                }
+                ActiveTool::WaterBrush => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("WaterBrush (GPU Animated UV):");
+                        ui.selectable_value(&mut self.water_cfg.add_water, true, "Paint Water (+)");
+                        ui.selectable_value(&mut self.water_cfg.add_water, false, "Dry (-)");
+                        ui.add(
+                            egui::Slider::new(&mut self.water_cfg.radius, 24.0..=260.0)
+                                .text("Radius"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.water_cfg.strength, 0.1..=1.0)
+                                .text("Strength"),
+                        );
+                        if let Some(water) = &mut self.scene.water {
+                            ui.add(
+                                egui::Slider::new(&mut water.wave_speed, 0.0..=3.0)
+                                    .text("Wave Speed"),
+                            );
+                        }
+                        if ui.small_button("Undo Brush").clicked() {
+                            self.raster_history.undo(
+                                self.scene.terrain.as_mut(),
+                                self.scene.water.as_mut(),
+                                self.scene.cave.as_mut(),
+                            );
+                        }
+                    });
+                }
+                ActiveTool::Text => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("TextTool (Curved / MSDF):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.text_cfg.text)
+                                .desired_width(140.0),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.text_cfg.font_size, 12.0..=96.0)
+                                .text("Size"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.text_cfg.curvature, -1.0..=1.0)
+                                .text("Curve"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.text_cfg.rotation_deg, -180.0..=180.0)
+                                .text("Rot°"),
+                        );
                     });
                 }
                 _ => {}
@@ -1461,6 +1981,213 @@ impl StudioTabViewer<'_> {
                         );
                     }
                 }
+                ActiveTool::Object => {
+                    if response.clicked_by(egui::PointerButton::Primary) {
+                        let layer = self.app.effective_draw_layer();
+                        let id = place_stamp_atomic(
+                            &mut self.app.arena,
+                            self.app.active_level,
+                            layer,
+                            world_pt,
+                            &self.app.object_cfg,
+                        );
+                        self.app.selection.selected = vec![id];
+                        self.app.status_message =
+                            "Placed stamp object (Ctrl+Z to undo)".to_string();
+                    }
+                }
+                ActiveTool::Scatter => {
+                    if response.clicked_by(egui::PointerButton::Primary)
+                        || response.drag_started_by(egui::PointerButton::Primary)
+                    {
+                        let layer = self.app.effective_draw_layer();
+                        let created = scatter_stamps_atomic(
+                            &mut self.app.arena,
+                            self.app.active_level,
+                            layer,
+                            world_pt,
+                            &mut self.app.scatter_cfg,
+                        );
+                        if !created.is_empty() {
+                            self.app.selection.selected = created.clone();
+                            self.app.status_message = format!(
+                                "Scattered {} Poisson-disc stamps (Ctrl+Z to undo)",
+                                created.len()
+                            );
+                        }
+                    }
+                }
+                ActiveTool::Path => {
+                    if response.double_clicked_by(egui::PointerButton::Primary)
+                        || response.clicked_by(egui::PointerButton::Secondary)
+                    {
+                        if self.app.path_draft_pts.len() >= 2 {
+                            let pts = std::mem::take(&mut self.app.path_draft_pts);
+                            let layer = self.app.effective_floor_layer();
+                            if let Some(id) = place_path_atomic(
+                                &mut self.app.arena,
+                                self.app.active_level,
+                                layer,
+                                pts,
+                                &self.app.path_cfg,
+                            ) {
+                                self.app.selection.selected = vec![id];
+                                self.app.status_message =
+                                    "Committed Chaikin + polar path (Ctrl+Z to undo)".to_string();
+                            }
+                        }
+                    } else if response.clicked_by(egui::PointerButton::Primary) {
+                        self.app.path_draft_pts.push(world_pt);
+                        self.app.status_message = format!(
+                            "Path: {} control pts (double-click, Right-Click, or Enter to finish)",
+                            self.app.path_draft_pts.len()
+                        );
+                    }
+                }
+                ActiveTool::TerrainBrush => {
+                    let scene_sz = Vec2::new(
+                        self.app.scene.dimensions.0 as f32,
+                        self.app.scene.dimensions.1 as f32,
+                    );
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(terrain) = &self.app.scene.terrain
+                    {
+                        self.app.terrain_stroke_before =
+                            Some((terrain.weights_a.clone(), terrain.weights_b.clone()));
+                    }
+                    if (response.dragged_by(egui::PointerButton::Primary)
+                        || response.clicked_by(egui::PointerButton::Primary))
+                        && let Some(terrain) = &mut self.app.scene.terrain
+                    {
+                        let single_before = if self.app.terrain_stroke_before.is_none() {
+                            Some((terrain.weights_a.clone(), terrain.weights_b.clone()))
+                        } else {
+                            None
+                        };
+                        if terrain.paint_disc(
+                            world_pt,
+                            scene_sz,
+                            self.app.terrain_cfg.radius,
+                            self.app.terrain_cfg.slot_index,
+                            self.app.terrain_cfg.strength,
+                        ) && let Some((ba, bb)) = single_before
+                        {
+                            self.app.raster_history.push_terrain(&ba, &bb, terrain);
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary)
+                        && let Some((ba, bb)) = self.app.terrain_stroke_before.take()
+                        && let Some(terrain) = &self.app.scene.terrain
+                    {
+                        self.app.raster_history.push_terrain(&ba, &bb, terrain);
+                        self.app.status_message = "Painted 8-slot GPU terrain splat".to_string();
+                    }
+                }
+                ActiveTool::CaveBrush => {
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(cave) = &self.app.scene.cave
+                    {
+                        self.app.cave_stroke_before = Some(cave.field.to_r8_bytes());
+                    }
+                    let mut cave_dirty = false;
+                    if (response.dragged_by(egui::PointerButton::Primary)
+                        || response.clicked_by(egui::PointerButton::Primary))
+                        && let Some(cave) = &mut self.app.scene.cave
+                    {
+                        let single_before = if self.app.cave_stroke_before.is_none() {
+                            Some(cave.field.to_r8_bytes())
+                        } else {
+                            None
+                        };
+                        cave.auto_walls = self.app.cave_cfg.auto_walls;
+                        let sign = if self.app.cave_cfg.carve { 1.0 } else { -1.0 };
+                        if cave.field.paint_disc(
+                            world_pt,
+                            self.app.cave_cfg.radius,
+                            sign * self.app.cave_cfg.strength,
+                        ) {
+                            cave.revision = cave.revision.saturating_add(1);
+                            cave_dirty = true;
+                            if let Some(before) = single_before {
+                                self.app.raster_history.push_cave(&before, cave);
+                            }
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let Some(before) = self.app.cave_stroke_before.take()
+                            && let Some(cave) = &self.app.scene.cave
+                        {
+                            self.app.raster_history.push_cave(&before, cave);
+                        }
+                        cave_dirty = true;
+                    }
+                    if cave_dirty && let Some(cave) = self.app.scene.cave.clone() {
+                        let wl = self.app.effective_draw_layer();
+                        let n = sync_cave_marching_squares_walls(
+                            &mut self.app.arena,
+                            self.app.active_level,
+                            wl,
+                            &cave,
+                        );
+                        self.app.status_message =
+                            format!("CaveBrush Marching Squares synced ({n} LoS wall segments)");
+                    }
+                }
+                ActiveTool::WaterBrush => {
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        && let Some(water) = &self.app.scene.water
+                    {
+                        self.app.water_stroke_before = Some(water.field.to_r8_bytes());
+                    }
+                    if (response.dragged_by(egui::PointerButton::Primary)
+                        || response.clicked_by(egui::PointerButton::Primary))
+                        && let Some(water) = &mut self.app.scene.water
+                    {
+                        let single_before = if self.app.water_stroke_before.is_none() {
+                            Some(water.field.to_r8_bytes())
+                        } else {
+                            None
+                        };
+                        let sign = if self.app.water_cfg.add_water {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        if water.field.paint_disc(
+                            world_pt,
+                            self.app.water_cfg.radius,
+                            sign * self.app.water_cfg.strength,
+                        ) {
+                            water.revision = water.revision.saturating_add(1);
+                            if let Some(before) = single_before {
+                                self.app.raster_history.push_water(&before, water);
+                            }
+                        }
+                    }
+                    if response.drag_stopped_by(egui::PointerButton::Primary)
+                        && let Some(before) = self.app.water_stroke_before.take()
+                        && let Some(water) = &self.app.scene.water
+                    {
+                        self.app.raster_history.push_water(&before, water);
+                        self.app.status_message = "Updated animated UV water surface".to_string();
+                    }
+                }
+                ActiveTool::Text => {
+                    if response.clicked_by(egui::PointerButton::Primary) {
+                        let layer = self.app.effective_draw_layer();
+                        if let Some(id) = place_label_atomic(
+                            &mut self.app.arena,
+                            self.app.active_level,
+                            layer,
+                            world_pt,
+                            &self.app.text_cfg,
+                        ) {
+                            self.app.selection.selected = vec![id];
+                            self.app.status_message =
+                                "Placed curved cartographic label (Ctrl+Z to undo)".to_string();
+                        }
+                    }
+                }
                 ActiveTool::PlaceLight => {
                     if response.clicked_by(egui::PointerButton::Primary) {
                         let layer = self.app.effective_draw_layer();
@@ -1518,6 +2245,73 @@ impl StudioTabViewer<'_> {
         ));
         let map_rect = Rect::from_two_pos(map_tl, map_br);
         painter.rect_filled(map_rect, 0.0, Color32::from_rgb(32, 34, 42));
+
+        // --- REAL WGPU VIEWPORT PASS (8-Slot Terrain Splatting + Animated UV Water) ---
+        if self.app.gpu_pipeline_ready {
+            let scene_sz = Vec2::new(
+                self.app.scene.dimensions.0 as f32,
+                self.app.scene.dimensions.1 as f32,
+            );
+            let time_sec = ui.input(|i| i.time as f32);
+            let (draw_terrain, terrain_uniform, terrain_upload) =
+                if let Some(splat) = &self.app.scene.terrain {
+                    let u = TerrainSplatUniform::from_scene(&camera, vp_size, scene_sz, splat);
+                    let upload = if splat.revision != self.app.last_uploaded_terrain_rev {
+                        self.app.last_uploaded_terrain_rev = splat.revision;
+                        Some(TerrainUploadPayload {
+                            dims: (splat.width as u32, splat.height as u32),
+                            revision: splat.revision,
+                            weights_a: splat.weights_a.clone(),
+                            weights_b: splat.weights_b.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    (true, u, upload)
+                } else {
+                    (false, bytemuck::Zeroable::zeroed(), None)
+                };
+
+            let (draw_water, water_uniform, water_upload) =
+                if let Some(water) = &self.app.scene.water {
+                    let has_water = water.field.values.iter().any(|&v| v >= 0.45);
+                    let u = WaterAnimatedUniform::from_scene(&camera, vp_size, water, time_sec);
+                    let upload = if water.revision != self.app.last_uploaded_water_rev {
+                        self.app.last_uploaded_water_rev = water.revision;
+                        let r8 = water.field.to_r8_bytes();
+                        let mut field_rgba = Vec::with_capacity(r8.len() * 4);
+                        for v in r8 {
+                            field_rgba.extend_from_slice(&[v, 0, 0, 255]);
+                        }
+                        Some(WaterUploadPayload {
+                            dims: (water.field.width as u32, water.field.height as u32),
+                            revision: water.revision,
+                            field_rgba,
+                        })
+                    } else {
+                        None
+                    };
+                    (has_water, u, upload)
+                } else {
+                    (false, bytemuck::Zeroable::zeroed(), None)
+                };
+
+            if draw_terrain || draw_water {
+                let cb = eframe::egui_wgpu::Callback::new_paint_callback(
+                    rect,
+                    ViewportGpuCallback {
+                        draw_terrain,
+                        terrain_uniform,
+                        terrain_upload,
+                        draw_water,
+                        water_uniform,
+                        water_upload,
+                    },
+                );
+                painter.add(cb);
+            }
+        }
+
         if let Some(tex) = &self.app.background_tex {
             painter.image(
                 tex.id(),
@@ -1525,6 +2319,40 @@ impl StudioTabViewer<'_> {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+        }
+
+        // CaveBrush Marching Squares cavern surface (carved interior + organic rocky rim)
+        if let Some(cave) = &self.app.scene.cave {
+            let polylines = cave.field.contour_polylines(0.5);
+            if !polylines.is_empty() {
+                let fc = cave.floor_color;
+                let cave_fill = Color32::from_rgba_unmultiplied(
+                    (fc.r * 255.0) as u8,
+                    (fc.g * 255.0) as u8,
+                    (fc.b * 255.0) as u8,
+                    (fc.a * 235.0) as u8,
+                );
+                let wc = cave.wall_color;
+                let rim_stroke = Stroke::new(
+                    (5.5 * self.app.camera.zoom).max(2.5),
+                    Color32::from_rgba_unmultiplied(
+                        (wc.r * 255.0) as u8,
+                        (wc.g * 255.0) as u8,
+                        (wc.b * 255.0) as u8,
+                        255,
+                    ),
+                );
+                for poly_pts in &polylines {
+                    if poly_pts.len() >= 3 {
+                        let poly = Polygon2D::from_exterior(poly_pts.clone());
+                        let tris = triangulate_polygon(&poly);
+                        paint_triangles_mesh(&painter, &tris, &to_screen, cave_fill);
+                        let screen_pts: Vec<Pos2> =
+                            poly_pts.iter().map(|&p| to_screen(p)).collect();
+                        painter.add(egui::Shape::closed_line(screen_pts, rim_stroke));
+                    }
+                }
+            }
         }
 
         // Dimmed Ghost Adjacent Level Overlay (for multi-level alignment)
@@ -1574,21 +2402,52 @@ impl StudioTabViewer<'_> {
             }
         }
 
-        // Paths
+        // Paths (Chaikin corner-cutting + Polar Ribbon Stroking mesh)
         for (_, opacity, path) in &eval.paths {
             if path.points.len() >= 2 {
                 let c = path.color;
-                let stroke = Stroke::new(
-                    (path.width * self.app.camera.zoom).max(1.5),
-                    Color32::from_rgba_unmultiplied(
-                        (c.r * 255.0) as u8,
-                        (c.g * 255.0) as u8,
-                        (c.b * 255.0) as u8,
-                        (c.a * *opacity * 255.0) as u8,
-                    ),
+                let fill = Color32::from_rgba_unmultiplied(
+                    (c.r * 255.0) as u8,
+                    (c.g * 255.0) as u8,
+                    (c.b * 255.0) as u8,
+                    (c.a * *opacity * 255.0) as u8,
                 );
-                let pts: Vec<Pos2> = path.points.iter().map(|&p| to_screen(p)).collect();
-                painter.add(egui::Shape::line(pts, stroke));
+                let edge_tint = Color32::from_rgba_unmultiplied(
+                    (c.r * 200.0) as u8,
+                    (c.g * 200.0) as u8,
+                    (c.b * 200.0) as u8,
+                    (c.a * *opacity * 220.0) as u8,
+                );
+                paint_polar_path_mesh(&painter, path, &to_screen, fill, edge_tint);
+            }
+        }
+
+        // Placed Stamps / Props (asynchronously cached GPU textures with rotation & tinting)
+        for (_, opacity, stamp) in &eval.stamps {
+            let tex_id = self.app.ensure_asset_texture(stamp.asset, None);
+            let tint = stamp.custom_tints[0];
+            let col = Color32::from_rgba_unmultiplied(
+                (tint.r * 255.0) as u8,
+                (tint.g * 255.0) as u8,
+                (tint.b * 255.0) as u8,
+                (stamp.opacity * *opacity * 255.0) as u8,
+            );
+            let half = Vec2::new(32.0 * stamp.scale.x.abs(), 32.0 * stamp.scale.y.abs())
+                .max(Vec2::splat(8.0));
+            if let Some(tid) = tex_id {
+                paint_rotated_textured_quad(
+                    &painter,
+                    tid,
+                    stamp.position,
+                    half,
+                    stamp.rotation_rad,
+                    &to_screen,
+                    col,
+                );
+            } else {
+                let c = to_screen(stamp.position);
+                let r = (half.x * self.app.camera.zoom).max(6.0);
+                painter.circle_filled(c, r, Color32::from_rgba_unmultiplied(120, 150, 180, 110));
             }
         }
 
@@ -1730,6 +2589,33 @@ impl StudioTabViewer<'_> {
                 &item.evaluated,
                 item.roof.color,
                 item.layer_opacity,
+            );
+        }
+
+        // Cartographic Text Labels (straight & curved arc baseline with MSDF-style crisp halo)
+        for (_, opacity, label) in &eval.labels {
+            paint_curved_label(&painter, label, &to_screen, self.app.camera.zoom, *opacity);
+        }
+
+        // Non-exportable TraceImage blueprint overlay (editor-only reference)
+        if let Some(trace) = &self.app.scene.trace_image
+            && trace.visible
+            && let Some(tex) = &self.app.trace_tex
+        {
+            let sz = tex.resolution_vec2();
+            let tl = to_screen(trace.offset);
+            let br = to_screen(trace.offset + Vec2::new(sz.x, sz.y) * trace.scale.max(0.1));
+            let tint = Color32::from_rgba_unmultiplied(
+                255,
+                255,
+                255,
+                (trace.opacity.clamp(0.05, 1.0) * 255.0) as u8,
+            );
+            painter.image(
+                tex.id(),
+                Rect::from_two_pos(tl, br),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                tint,
             );
         }
 
@@ -2349,6 +3235,114 @@ impl StudioTabViewer<'_> {
                     paint_evaluated_roof(painter, to_screen, &eval_roof, roof.color, 0.72);
                 }
             }
+            ActiveTool::Object => {
+                if let Some(hw) = hover_world {
+                    let half = Vec2::splat(32.0 * self.app.object_cfg.scale.clamp(0.25, 4.0));
+                    if let Some(handle) = self.app.gpu_textures.get(&self.app.object_cfg.asset) {
+                        paint_rotated_textured_quad(
+                            painter,
+                            handle.id(),
+                            hw,
+                            half,
+                            self.app.object_cfg.rotation_deg.to_radians(),
+                            to_screen,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 175),
+                        );
+                    } else {
+                        painter.circle_stroke(
+                            to_screen(hw),
+                            (half.x * zoom).max(10.0),
+                            Stroke::new(1.5, Color32::from_rgb(100, 225, 255)),
+                        );
+                    }
+                }
+            }
+            ActiveTool::Scatter => {
+                if let Some(hw) = hover_world {
+                    let r_screen = self.app.scatter_cfg.brush_radius * zoom;
+                    painter.circle_stroke(
+                        to_screen(hw),
+                        r_screen,
+                        Stroke::new(1.8, Color32::from_rgb(110, 235, 145)),
+                    );
+                }
+            }
+            ActiveTool::Path => {
+                if !self.app.path_draft_pts.is_empty() {
+                    let mut preview_pts = self.app.path_draft_pts.clone();
+                    if let Some(hw) = hover_world {
+                        preview_pts.push(hw);
+                    }
+                    let dummy = core_schema::PathEntity {
+                        points: preview_pts,
+                        width: self.app.path_cfg.width,
+                        color: self.app.path_cfg.color,
+                        is_river: self.app.path_cfg.is_river,
+                        smooth_iterations: self.app.path_cfg.smooth_iterations,
+                        taper: self.app.path_cfg.taper,
+                        closed: self.app.path_cfg.closed,
+                    };
+                    let fill = Color32::from_rgba_unmultiplied(255, 220, 120, 110);
+                    let edge = Color32::from_rgba_unmultiplied(255, 220, 120, 165);
+                    paint_polar_path_mesh(painter, &dummy, to_screen, fill, edge);
+                    for &p in &self.app.path_draft_pts {
+                        painter.circle_filled(to_screen(p), 4.5, Color32::from_rgb(255, 220, 110));
+                    }
+                }
+            }
+            ActiveTool::TerrainBrush => {
+                if let Some(hw) = hover_world {
+                    painter.circle_stroke(
+                        to_screen(hw),
+                        self.app.terrain_cfg.radius * zoom,
+                        Stroke::new(1.8, Color32::from_rgb(240, 200, 110)),
+                    );
+                }
+            }
+            ActiveTool::CaveBrush => {
+                if let Some(hw) = hover_world {
+                    let col = if self.app.cave_cfg.carve {
+                        Color32::from_rgb(235, 175, 115)
+                    } else {
+                        Color32::from_rgb(220, 95, 95)
+                    };
+                    painter.circle_stroke(
+                        to_screen(hw),
+                        self.app.cave_cfg.radius * zoom,
+                        Stroke::new(1.8, col),
+                    );
+                }
+            }
+            ActiveTool::WaterBrush => {
+                if let Some(hw) = hover_world {
+                    let col = if self.app.water_cfg.add_water {
+                        Color32::from_rgb(80, 205, 255)
+                    } else {
+                        Color32::from_rgb(235, 130, 90)
+                    };
+                    painter.circle_stroke(
+                        to_screen(hw),
+                        self.app.water_cfg.radius * zoom,
+                        Stroke::new(1.8, col),
+                    );
+                }
+            }
+            ActiveTool::Text => {
+                if let Some(hw) = hover_world
+                    && !self.app.text_cfg.text.trim().is_empty()
+                {
+                    let dummy = core_schema::LabelEntity {
+                        text: self.app.text_cfg.text.clone(),
+                        position: hw,
+                        font_size: self.app.text_cfg.font_size,
+                        curvature: self.app.text_cfg.curvature,
+                        rotation_rad: self.app.text_cfg.rotation_deg.to_radians(),
+                        color: self.app.text_cfg.color,
+                        outline_color: self.app.text_cfg.outline_color,
+                    };
+                    paint_curved_label(painter, &dummy, to_screen, zoom, 0.72);
+                }
+            }
             _ => {}
         }
     }
@@ -2539,6 +3533,49 @@ impl StudioTabViewer<'_> {
             ui.add(
                 egui::Slider::new(&mut self.app.scene.grid.cell_size, 24.0..=256.0).text("Cell px"),
             );
+
+            ui.separator();
+
+            // --- TRACE IMAGE REFERENCE (Non-exportable) ---
+            ui.heading("TraceImage (Reference)");
+            let ctx = ui.ctx().clone();
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if ui.button("Load Image...").clicked() {
+                    self.app.load_trace_image_dialog(&ctx);
+                }
+                if ui.button("Demo Blueprint").clicked() {
+                    self.app.load_demo_trace_blueprint(&ctx);
+                }
+                if self.app.scene.trace_image.is_some() && ui.small_button("Clear").clicked() {
+                    self.app.scene.trace_image = None;
+                    self.app.trace_tex = None;
+                }
+            });
+            if let Some(trace) = &mut self.app.scene.trace_image {
+                ui.label(&trace.label);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut trace.visible, "Visible");
+                    ui.checkbox(&mut trace.locked, "Locked");
+                });
+                ui.add(egui::Slider::new(&mut trace.opacity, 0.05..=1.0).text("Opacity"));
+                if !trace.locked {
+                    ui.add(egui::Slider::new(&mut trace.scale, 0.2..=4.0).text("Scale"));
+                    ui.horizontal(|ui| {
+                        ui.label("Offset:");
+                        ui.add(
+                            egui::DragValue::new(&mut trace.offset.x)
+                                .speed(4.0)
+                                .prefix("X:"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut trace.offset.y)
+                                .speed(4.0)
+                                .prefix("Y:"),
+                        );
+                    });
+                }
+            }
         });
     }
 
@@ -2845,6 +3882,90 @@ impl StudioTabViewer<'_> {
                     }
                 });
             }
+            EntityPayload::Stamp(s) => {
+                ui.label(format!("Asset ID: #{}", s.asset.0));
+                if ui
+                    .add(egui::Slider::new(&mut s.scale.x, 0.25..=4.0).text("Scale X"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut s.scale.y, 0.25..=4.0).text("Scale Y"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                let mut deg = s.rotation_rad.to_degrees();
+                if ui
+                    .add(egui::Slider::new(&mut deg, -180.0..=180.0).text("Rotation°"))
+                    .changed()
+                {
+                    s.rotation_rad = deg.to_radians();
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut s.opacity, 0.05..=1.0).text("Opacity"))
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+            EntityPayload::Path(p) => {
+                ui.label(format!("Control Points: {}", p.points.len()));
+                if ui
+                    .add(egui::Slider::new(&mut p.width, 4.0..=160.0).text("Width px"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut p.smooth_iterations, 0..=4).text("Chaikin"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut p.taper, 0.0..=0.45).text("Taper"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui.checkbox(&mut p.closed, "Closed Loop").changed() {
+                    changed = true;
+                }
+                if ui.checkbox(&mut p.is_river, "River Channel").changed() {
+                    changed = true;
+                }
+            }
+            EntityPayload::Label(lb) => {
+                ui.horizontal(|ui| {
+                    ui.label("Text:");
+                    if ui.text_edit_singleline(&mut lb.text).changed() {
+                        changed = true;
+                    }
+                });
+                if ui
+                    .add(egui::Slider::new(&mut lb.font_size, 10.0..=128.0).text("Font px"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Slider::new(&mut lb.curvature, -1.0..=1.0).text("Curvature"))
+                    .changed()
+                {
+                    changed = true;
+                }
+                let mut deg = lb.rotation_rad.to_degrees();
+                if ui
+                    .add(egui::Slider::new(&mut deg, -180.0..=180.0).text("Rotation°"))
+                    .changed()
+                {
+                    lb.rotation_rad = deg.to_radians();
+                    changed = true;
+                }
+            }
             _ => {}
         }
 
@@ -2857,35 +3978,128 @@ impl StudioTabViewer<'_> {
     }
 
     fn draw_asset_browser(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Instant Asset Search (FTS5)");
-        let resp = ui.text_edit_singleline(&mut self.app.asset_search_query);
-        if resp.changed() {
-            self.app.refresh_asset_search();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if ui.button("Index Local Pack Folder...").clicked() {
-            self.app.index_pack_folder_dialog();
-        }
-        ui.separator();
-        if self.app.asset_results.is_empty() {
-            ui.label(
-                "No packs indexed yet. Use File -> Index Asset Pack Folder to index .cpack / GDPC archive packs without startup lag.",
+        ui.heading("GPU Thumbnail Browser (FTS5 + LRU)");
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.app.asset_search_query)
+                    .hint_text("Search stamps, trees, rocks..."),
             );
-        } else {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for item in &self.app.asset_results {
-                    ui.label(format!("[{:?}] {}", item.category, item.name));
+            if resp.changed() {
+                self.app.refresh_asset_search();
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let mut cat_changed = false;
+            for (label, cat) in [
+                ("All", None),
+                ("Objects", Some(AssetCategory::Object)),
+                ("Symbols", Some(AssetCategory::Symbol)),
+                ("Textures", Some(AssetCategory::Texture)),
+            ] {
+                if ui
+                    .selectable_label(self.app.asset_category_filter == cat, label)
+                    .clicked()
+                {
+                    self.app.asset_category_filter = cat;
+                    cat_changed = true;
+                }
+            }
+            if cat_changed {
+                self.app.refresh_asset_search();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.small_button("Index Pack Folder...").clicked() {
+                self.app.index_pack_folder_dialog();
+            }
+            ui.label(format!(
+                "GPU Cache: {} tex ({:.2}/{:.0} MB)",
+                self.app.tex_budget.resident_count(),
+                self.app.tex_budget.used_bytes() as f32 / (1024.0 * 1024.0),
+                self.app.tex_budget.max_bytes() as f32 / (1024.0 * 1024.0),
+            ));
+        });
+        ui.separator();
+
+        if self.app.asset_results.is_empty() {
+            ui.label("No matching assets found.");
+            return;
+        }
+
+        let items = self.app.asset_results.clone();
+        let mut pick_object: Option<(AssetId, String)> = None;
+        let mut toggle_scatter: Option<AssetId> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for item in &items {
+                    let is_active = self.app.object_cfg.asset == item.id;
+                    let in_scatter = self.app.scatter_cfg.assets.contains(&item.id);
+                    let tex_id = self.app.ensure_asset_texture(item.id, Some(64));
+
+                    ui.group(|ui| {
+                        ui.set_width(96.0);
+                        ui.vertical_centered(|ui| {
+                            if let Some(tid) = tex_id {
+                                let img = egui::Image::new((tid, EguiVec2::splat(56.0)));
+                                if ui
+                                    .add(egui::Button::image(img).selected(is_active))
+                                    .on_hover_text("Click to select for ObjectTool")
+                                    .clicked()
+                                {
+                                    pick_object = Some((item.id, item.name.clone()));
+                                }
+                            } else if ui
+                                .add_sized(
+                                    EguiVec2::splat(56.0),
+                                    egui::Button::new("...").selected(is_active),
+                                )
+                                .clicked()
+                            {
+                                pick_object = Some((item.id, item.name.clone()));
+                            }
+                            ui.small(&item.name);
+                            let sc_label = if in_scatter {
+                                "Scatter ✓"
+                            } else {
+                                "+ Scatter"
+                            };
+                            if ui.small_button(sc_label).clicked() {
+                                toggle_scatter = Some(item.id);
+                            }
+                        });
+                    });
                 }
             });
+        });
+
+        if let Some((id, name)) = pick_object {
+            self.app.object_cfg.asset = id;
+            self.app.tool = ActiveTool::Object;
+            self.app.status_message =
+                format!("ObjectTool selected '{name}' — click canvas to place");
+        }
+        if let Some(id) = toggle_scatter {
+            if let Some(pos) = self.app.scatter_cfg.assets.iter().position(|&x| x == id) {
+                if self.app.scatter_cfg.assets.len() > 1 {
+                    self.app.scatter_cfg.assets.remove(pos);
+                }
+            } else {
+                self.app.scatter_cfg.assets.push(id);
+            }
         }
     }
 
     fn draw_history(&mut self, ui: &mut egui::Ui) {
         ui.heading("MVCC Generational History");
         ui.label(format!(
-            "Current Generation: {} / Max: {}",
+            "Current Generation: {} / Max: {} | Raster LZ4: {:.1} KiB",
             self.app.arena.current_generation(),
-            self.app.arena.max_generation()
+            self.app.arena.max_generation(),
+            self.app.raster_history.compressed_bytes() as f32 / 1024.0
         ));
         ui.horizontal(|ui| {
             if ui
@@ -2924,6 +4138,144 @@ impl StudioTabViewer<'_> {
                 self.app.status_message = format!("Restored snapshot '{name}'");
             }
         }
+    }
+}
+
+/// Paints a Chaikin-smoothed polar ribbon path as a seamless `egui::Mesh` with subtle cross-section shading.
+fn paint_polar_path_mesh(
+    painter: &egui::Painter,
+    path: &core_schema::PathEntity,
+    to_screen: &impl Fn(Vec2) -> Pos2,
+    center_fill: Color32,
+    edge_fill: Color32,
+) {
+    let (verts, indices) = tessellate_polar_path(
+        &path.points,
+        path.width,
+        path.smooth_iterations as usize,
+        path.closed,
+        path.taper,
+    );
+    if verts.is_empty() || indices.is_empty() {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(verts.len());
+    for v in &verts {
+        let col = if v.uv.y < 0.5 { center_fill } else { edge_fill };
+        mesh.colored_vertex(to_screen(v.pos), col);
+    }
+    mesh.indices = indices;
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a rotated, scaled, custom-tinted textured stamp quad using `egui::Mesh`.
+fn paint_rotated_textured_quad(
+    painter: &egui::Painter,
+    tex_id: egui::TextureId,
+    center: Vec2,
+    half_size: Vec2,
+    rotation_rad: f32,
+    to_screen: &impl Fn(Vec2) -> Pos2,
+    tint: Color32,
+) {
+    let (sin, cos) = rotation_rad.sin_cos();
+    let corner = |lx: f32, ly: f32| -> Pos2 {
+        let w = center + Vec2::new(lx * cos - ly * sin, lx * sin + ly * cos);
+        to_screen(w)
+    };
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    let uvs = [
+        Pos2::new(0.0, 0.0),
+        Pos2::new(1.0, 0.0),
+        Pos2::new(1.0, 1.0),
+        Pos2::new(0.0, 1.0),
+    ];
+    let positions = [
+        corner(-half_size.x, -half_size.y),
+        corner(half_size.x, -half_size.y),
+        corner(half_size.x, half_size.y),
+        corner(-half_size.x, half_size.y),
+    ];
+    for i in 0..4 {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: positions[i],
+            uv: uvs[i],
+            color: tint,
+        });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// Paints a straight or circularly curved cartographic label with crisp outline halo.
+fn paint_curved_label(
+    painter: &egui::Painter,
+    label: &core_schema::LabelEntity,
+    to_screen: &impl Fn(Vec2) -> Pos2,
+    zoom: f32,
+    layer_opacity: f32,
+) {
+    let chars: Vec<char> = label.text.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let font_px = (label.font_size * zoom).clamp(7.0, 160.0);
+    let font_id = egui::FontId::proportional(font_px);
+    let fill = Color32::from_rgba_unmultiplied(
+        (label.color.r * 255.0) as u8,
+        (label.color.g * 255.0) as u8,
+        (label.color.b * 255.0) as u8,
+        (label.color.a * layer_opacity * 255.0) as u8,
+    );
+    let outline = Color32::from_rgba_unmultiplied(
+        (label.outline_color.r * 255.0) as u8,
+        (label.outline_color.g * 255.0) as u8,
+        (label.outline_color.b * 255.0) as u8,
+        (label.outline_color.a * layer_opacity * 255.0) as u8,
+    );
+
+    let placements = curved_text_glyph_transforms(
+        chars.len(),
+        label.position,
+        label.font_size,
+        label.curvature,
+        label.rotation_rad,
+    );
+
+    let halo = (font_px * 0.065).clamp(1.0, 3.5);
+    let offsets = [
+        EguiVec2::new(-halo, 0.0),
+        EguiVec2::new(halo, 0.0),
+        EguiVec2::new(0.0, -halo),
+        EguiVec2::new(0.0, halo),
+    ];
+
+    for (ch, place) in chars.iter().zip(placements.iter()) {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let s = ch.to_string();
+        let center_s = to_screen(place.pos);
+        for off in offsets {
+            let galley = painter.layout_no_wrap(s.clone(), font_id.clone(), outline);
+            let half = galley.size() * 0.5;
+            let (sin, cos) = place.angle_rad.sin_cos();
+            let rot_half = EguiVec2::new(half.x * cos - half.y * sin, half.x * sin + half.y * cos);
+            painter.add(egui::Shape::Text(
+                egui::epaint::TextShape::new(center_s - rot_half + off, galley, outline)
+                    .with_angle(place.angle_rad),
+            ));
+        }
+        let galley = painter.layout_no_wrap(s, font_id.clone(), fill);
+        let half = galley.size() * 0.5;
+        let (sin, cos) = place.angle_rad.sin_cos();
+        let rot_half = EguiVec2::new(half.x * cos - half.y * sin, half.x * sin + half.y * cos);
+        painter.add(egui::Shape::Text(
+            egui::epaint::TextShape::new(center_s - rot_half, galley, fill)
+                .with_angle(place.angle_rad),
+        ));
     }
 }
 

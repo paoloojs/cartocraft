@@ -214,7 +214,7 @@ pub struct FloorPolyEntity {
     pub fill_asset: Option<AssetId>,
 }
 
-/// Smooth path/road/river polyline with variable width.
+/// Smooth path/road/river polyline with Chaikin smoothing and polar ribbon stroking.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PathEntity {
     /// Control points in world pixels.
@@ -225,6 +225,19 @@ pub struct PathEntity {
     pub color: ColorRgba,
     /// Whether this path represents a freshwater river channel.
     pub is_river: bool,
+    /// Number of Chaikin corner-cutting smoothing passes (`0..=4`).
+    #[serde(default = "default_path_smooth")]
+    pub smooth_iterations: u8,
+    /// End-width taper ratio (`0.0..=0.45`).
+    #[serde(default)]
+    pub taper: f32,
+    /// Whether the path forms a closed loop.
+    #[serde(default)]
+    pub closed: bool,
+}
+
+const fn default_path_smooth() -> u8 {
+    2
 }
 
 /// Placed sprite/stamp supporting 3-channel RGB custom tinting and blend modes.

@@ -2,6 +2,9 @@
 
 use crate::entities::{ColorRgba, EntityPayload};
 use crate::ids::{EntityId, LayerId, LevelId, SceneId};
+use crate::terrain::{
+    BiomePreset, CaveSurfaceDoc, TerrainSplatMap, TraceImageDoc, WaterSurfaceDoc,
+};
 use core_math::GridSpec;
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
@@ -303,6 +306,18 @@ pub struct SceneDocument {
     pub layers: Vec<LayerDoc>,
     /// Scene entities keyed with stable IDs.
     pub entities: Vec<(EntityId, LayerId, u64, EntityPayload)>,
+    /// Optional 8-slot height-modulated terrain splat map (`TerrainBrush`).
+    #[serde(default)]
+    pub terrain: Option<TerrainSplatMap>,
+    /// Optional animated UV water scalar field (`WaterBrush`).
+    #[serde(default)]
+    pub water: Option<WaterSurfaceDoc>,
+    /// Optional Marching Squares cavern scalar field (`CaveBrush`).
+    #[serde(default)]
+    pub cave: Option<CaveSurfaceDoc>,
+    /// Optional non-exportable reference blueprint image (`TraceImage`).
+    #[serde(default)]
+    pub trace_image: Option<TraceImageDoc>,
 }
 
 impl SceneDocument {
@@ -367,6 +382,18 @@ impl SceneDocument {
                 },
             ],
             entities: Vec::new(),
+            terrain: Some(TerrainSplatMap::new(128, 96, BiomePreset::TemperateForest)),
+            water: Some(WaterSurfaceDoc::new_for_scene(
+                width.max(64),
+                height.max(64),
+                20.0,
+            )),
+            cave: Some(CaveSurfaceDoc::new_for_scene(
+                width.max(64),
+                height.max(64),
+                20.0,
+            )),
+            trace_image: None,
         }
     }
 
